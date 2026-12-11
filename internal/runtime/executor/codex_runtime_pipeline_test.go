@@ -13,10 +13,66 @@ import (
 	"github.com/klauspost/compress/zstd"
 	internalcache "github.com/router-for-me/CLIProxyAPI/v8/internal/cache"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	bridge "github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps/codexruntime"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
+
+func TestCodexRuntimeCredentialImagePolicyAndFinalPayload(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		for _, tc := range []struct {
+			name      string
+			global    config.DisableImageGenerationMode
+			override  string
+			wantImage bool
+		}{
+			{"credential_all", config.DisableImageGenerationOff, "true", false},
+			{"credential_chat", config.DisableImageGenerationOff, "chat", false},
+			{"credential_enabled", config.DisableImageGenerationAll, "false", true},
+			{"credential_passthrough", config.DisableImageGenerationAll, "passthrough", true},
+		} {
+			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
+				captured := make(chan bridge.Request, 1)
+				settings, auth := runtimeTestMaster(t, "image-policy", func(c *websocket.Conn, m runtimeTestRPC, request bridge.Request) {
+					captured <- request
+					runtimeTestAccept(c, m, request)
+					runtimeTestFinish(c, request, runtimeTerminal)
+				})
+				auth.Attributes["codex_disable_image_generation"] = tc.override
+				cfg := &config.Config{Codex: config.CodexConfig{Runtime: settings}, SDKConfig: config.SDKConfig{DisableImageGeneration: tc.global}}
+				cfg.Payload.Override = []config.PayloadRule{{Models: []config.PayloadModelRule{{Name: "runtime-model"}}, Params: map[string]any{"service_tier": "auto"}}}
+				req := coreexecutor.Request{Model: "runtime-model", Payload: []byte(`{"model":"runtime-model","input":[{"role":"user","content":"hello"}],"service_tier":"default","tools":[{"type":"image_generation"},{"type":"function","name":"lookup","parameters":{"type":"object"}}]}`)}
+				opts := runtimeTestOptions()
+				opts.Stream = stream
+				e := NewCodexRuntimeExecutor(cfg)
+				if stream {
+					result, err := e.ExecuteStream(context.Background(), auth, req, opts)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for chunk := range result.Chunks {
+						if chunk.Err != nil {
+							t.Fatal(chunk.Err)
+						}
+					}
+				} else if _, err := e.Execute(context.Background(), auth, req, opts); err != nil {
+					t.Fatal(err)
+				}
+				request := <-captured
+				if got := helps.HasCodexImageTool(request.Request); got != tc.wantImage {
+					t.Fatalf("image tool present=%t, want %t: %s", got, tc.wantImage, request.Request)
+				}
+				if ojson.GetBytes(request.Request, "service_tier").String() != "auto" {
+					t.Fatalf("final tier override lost: %s", request.Request)
+				}
+				if !strings.Contains(string(request.Request), "lookup") {
+					t.Fatalf("unrelated tool removed: %s", request.Request)
+				}
+			})
+		}
+	}
+}
 
 // Compare shared preprocessing at the HTTP and bridge boundaries. Native input
 // keeps controls and declarations that a direct HTTP wire builder may consume.

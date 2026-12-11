@@ -59,37 +59,6 @@ func NormalizeCodexServiceTier(body []byte) []byte {
 	return updated
 }
 
-// omitCodexDefaultServiceTier preserves native Codex omission semantics after
-// payload rules without changing explicit accelerated or custom tier values.
-func omitCodexDefaultServiceTier(body []byte) []byte {
-	value := ojson.GetBytes(body, "service_tier")
-	if value.Type != ojson.String {
-		return body
-	}
-	switch strings.ToLower(strings.TrimSpace(value.String())) {
-	case "default", "auto":
-		if updated, errDelete := ojson.DeleteBytes(body, "service_tier"); errDelete == nil {
-			return updated
-		}
-	}
-	return body
-}
-
-// omitCodexDefaultServiceTierDoc preserves the native omission of ordinary tiers.
-func omitCodexDefaultServiceTierDoc(doc *ojson.Doc) {
-	if doc == nil {
-		return
-	}
-	value := doc.Get("service_tier")
-	if value.Type != ojson.String {
-		return
-	}
-	tier := strings.ToLower(strings.TrimSpace(value.String()))
-	if tier == "default" || tier == "auto" {
-		_ = doc.Delete("service_tier")
-	}
-}
-
 // NormalizeCodexServiceTierDoc canonicalizes direct Codex tiers in place.
 func NormalizeCodexServiceTierDoc(doc *ojson.Doc) {
 	if doc == nil {
@@ -114,12 +83,18 @@ func NormalizeCodexServiceTierDoc(doc *ojson.Doc) {
 	}
 }
 
-// NormalizeCodexRuntimeServiceTierDoc retains native values except the public fast alias.
+// NormalizeCodexRuntimeServiceTierDoc omits ordinary tiers before payload rules
+// while retaining explicit native values and normalizing the public fast alias.
 func NormalizeCodexRuntimeServiceTierDoc(doc *ojson.Doc) {
 	if doc == nil {
 		return
 	}
-	if value := doc.Get("service_tier"); value.Type == ojson.String && strings.EqualFold(strings.TrimSpace(value.String()), "fast") {
-		_ = doc.Set("service_tier", "priority")
+	if value := doc.Get("service_tier"); value.Type == ojson.String {
+		switch strings.ToLower(strings.TrimSpace(value.String())) {
+		case "fast":
+			_ = doc.Set("service_tier", "priority")
+		case "default", "auto":
+			_ = doc.Delete("service_tier")
+		}
 	}
 }

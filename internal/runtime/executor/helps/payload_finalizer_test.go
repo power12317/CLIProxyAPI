@@ -31,7 +31,7 @@ func TestPayloadFinalizerDefaultsUseOriginalAndNormalizeBeforeRules(t *testing.T
 	}
 }
 
-func TestPayloadFinalizerCodexOmitsOrdinaryTierOverrides(t *testing.T) {
+func TestPayloadFinalizerPreservesExplicitTierOverrides(t *testing.T) {
 	for _, executor := range []string{"codex", "codex-websockets", "openai"} {
 		for _, tier := range []string{"default", "auto", "priority", "ultrafast", "flex", "custom"} {
 			t.Run(executor+"/"+tier, func(t *testing.T) {
@@ -43,12 +43,13 @@ func TestPayloadFinalizerCodexOmitsOrdinaryTierOverrides(t *testing.T) {
 				finalize := NewPayloadFinalizer(cfg, executor, req.Model, "codex", "", nil, req, cliproxyexecutor.Options{})
 				out := finalize([]byte(`{"service_tier":"priority","instructions":"original"}`))
 				value := ojson.GetBytes(out, "service_tier")
-				if executor != "openai" && (tier == "default" || tier == "auto") {
-					if value.Exists() {
-						t.Fatalf("ordinary tier must be omitted: %s", out)
-					}
-				} else if value.String() != tier {
+				if value.String() != tier {
 					t.Fatalf("explicit tier changed: %s", out)
+				}
+				doc := ojson.NewDocString(`{"service_tier":"priority","instructions":"original"}`)
+				FinalizePayloadDoc(WithPayloadFinalizer(context.Background(), finalize), doc)
+				if doc.Get("service_tier").String() != tier || doc.Get("instructions").String() != "configured" {
+					t.Fatalf("document finalizer changed explicit rules: %s", doc.Bytes())
 				}
 				if ojson.GetBytes(out, "instructions").String() != "configured" {
 					t.Fatalf("unrelated payload override changed: %s", out)

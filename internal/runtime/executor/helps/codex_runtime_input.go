@@ -41,12 +41,16 @@ func ApplyCodexRuntimeImagePolicy(body []byte, strip bool) []byte {
 	return transformCodexToolLists(body, filter)
 }
 
-// NormalizeCodexRuntimeServiceTier maps a public alias while leaving other
-// explicit business values for native capability mapping.
+// NormalizeCodexRuntimeServiceTier normalizes built-in tiers before payload rules.
 func NormalizeCodexRuntimeServiceTier(body []byte) []byte {
 	value := ojson.GetBytes(body, "service_tier")
-	if value.Type == ojson.String && strings.EqualFold(strings.TrimSpace(value.String()), "fast") {
-		body, _ = ojson.SetBytes(body, "service_tier", "priority")
+	if value.Type == ojson.String {
+		switch strings.ToLower(strings.TrimSpace(value.String())) {
+		case "fast", "default", "auto":
+			doc := ojson.NewDoc(body)
+			NormalizeCodexRuntimeServiceTierDoc(doc)
+			return doc.Bytes()
+		}
 	}
 	return body
 }
