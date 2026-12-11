@@ -62,7 +62,32 @@ func ConvertClaudeRequestToCodexContext(ctx context.Context, modelName string, i
 func ConvertClaudeRequestToCodexWithCompatContext(ctx context.Context, modelName string, inputRawJSON []byte, stream bool) ([]byte, error) {
 	return convertClaudeRequestToCodexWithOptions(modelName, inputRawJSON, stream, true, translatorcommon.VisibleCodexCommentary(ctx), translatorcommon.IsModelInput(ctx))
 }
-func convertClaudeRequestToCodexWithOptions(modelName string, inputRawJSON []byte, _ bool, preserveEmptyThinkingBlocks, visibleCommentary, modelInput bool) ([]byte, error) {
+
+// ConvertClaudeRequestToResponses uses the common Responses message and tool shapes without Codex wire defaults.
+func ConvertClaudeRequestToResponses(modelName string, inputRawJSON []byte, stream bool) ([]byte, error) {
+	return convertClaudeRequestToCodexWithOptions(modelName, inputRawJSON, stream, false, false, false, false)
+}
+
+// shouldEmitCodexAssistantPhase reports whether inferred assistant message phases
+// ("commentary" / "final_answer") should be written for the resolved target model.
+// Explicit OpenAI/Codex GPT models always receive inferred phases; unmapped
+// deployment aliases only default to the Codex GPT family on the Codex path
+// (matching CodexReplaySignatureForTarget), while generic Responses targets with
+// unknown models and known non-GPT families (Grok, Meta Muse, Kimi, SWE, etc.)
+// are left without inferred phase fields.
+func shouldEmitCodexAssistantPhase(targetModel string, codex bool) bool {
+	switch sigcompat.SignatureProviderFromModelName(thinking.ParseSuffix(targetModel).ModelName) {
+	case sigcompat.SignatureProviderGPT:
+		return true
+	case sigcompat.SignatureProviderUnknown:
+		return codex
+	default:
+		return false
+	}
+}
+
+func convertClaudeRequestToCodexWithOptions(modelName string, inputRawJSON []byte, stream, preserveEmptyThinkingBlocks, visibleCommentary, modelInput bool, codexValues ...bool) ([]byte, error) {
+	codex := len(codexValues) == 0 || codexValues[0]
 	rawJSON := inputRawJSON
 	var drops translatorcommon.UserTurnDrops
 
@@ -80,6 +105,7 @@ func convertClaudeRequestToCodexWithOptions(modelName string, inputRawJSON []byt
 		}
 	}
 	signatureTargetModel := translatorcommon.ResolveCodexReplayTargetModel(modelName, rawJSON)
+	emitAssistantPhase := shouldEmitCodexAssistantPhase(signatureTargetModel, codex)
 	_ = templateDoc.Set("model", modelName)
 	maxOutputTokens := rootResult.Get("max_tokens")
 	if !maxOutputTokens.Exists() {
@@ -148,12 +174,25 @@ func convertClaudeRequestToCodexWithOptions(modelName string, inputRawJSON []byt
 		var pendingToolUseIDs []string
 		var pendingSystemReminders [][]byte
 		var pendingCommentaryMirror string
+		var pendingFinalAssistantDoc *ojson.Doc
+		pendingFinalAssistantIdx := -1
+
+		finalizePendingFinalAssistant := func(phase string) {
+			if pendingFinalAssistantDoc == nil {
+				return
+			}
+			_ = pendingFinalAssistantDoc.Set("phase", phase)
+			inputItems[pendingFinalAssistantIdx] = pendingFinalAssistantDoc.Bytes()
+			pendingFinalAssistantDoc = nil
+			pendingFinalAssistantIdx = -1
+		}
 
 		for i := 0; i < len(messageResults); i++ {
 			messageResult := messageResults[i]
 			messageRole := messageResult.Get("role").String()
 			if messageRole != "assistant" {
 				pendingCommentaryMirror = ""
+				finalizePendingFinalAssistant("final_answer")
 			}
 			if messageRole == "system" {
 				systemContent := messageResult.Get("content")
@@ -166,7 +205,7 @@ func convertClaudeRequestToCodexWithOptions(modelName string, inputRawJSON []byt
 						inputItems = append(inputItems, message)
 					}
 				}
-				if additionalTools, ok := convertClaudeSystemAdditionalTools(systemContent, toolsResult, &declaredToolsByName, &declaredToolsIndexed, toolNameMap, emittedToolNames); ok {
+				if additionalTools, ok := convertClaudeSystemAdditionalTools(systemContent, toolsResult, &declaredToolsByName, &declaredToolsIndexed, toolNameMap, emittedToolNames, codex); ok {
 					hasAdditionalTools = true
 					if len(pendingToolUseIDs) > 0 {
 						pendingSystemReminders = append(pendingSystemReminders, additionalTools)
@@ -210,7 +249,7 @@ func convertClaudeRequestToCodexWithOptions(modelName string, inputRawJSON []byt
 					return
 				}
 				emittedToolNames[origName] = struct{}{}
-				turnDiscoveredTools = append(turnDiscoveredTools, convertClaudeFunctionToolToCodex(def, toolNameMap))
+				turnDiscoveredTools = append(turnDiscoveredTools, convertClaudeFunctionToolToCodex(def, toolNameMap, codex))
 			}
 
 			flushTurnDiscoveredTools := func() {
@@ -229,13 +268,20 @@ func convertClaudeRequestToCodexWithOptions(modelName string, inputRawJSON []byt
 				if len(contentItems) > 0 {
 					turnSendable += bufferedSendable
 					bufferedSendable = 0
-					message := []byte(`{"type":"message","role":""}`)
-					message, _ = ojson.SetBytes(message, "role", messageRole)
-					message, _ = ojson.SetRawBytes(message, "content", translatorcommon.JoinRawArray(contentItems))
+					messageDoc := ojson.NewDocString(`{"type":"message","role":""}`)
+					_ = messageDoc.Set("role", messageRole)
+					_ = messageDoc.SetRawBytes("content", translatorcommon.JoinRawArray(contentItems))
 					if modelInput {
-						message = translatorcommon.PreserveModelInputFields(message, messageResult, "type", "role", "content")
+						translatorcommon.PreserveModelInputFieldsDoc(messageDoc, messageResult, "type", "role", "content")
 					}
-					inputItems = append(inputItems, message)
+					if messageRole == "assistant" && emitAssistantPhase {
+						finalizePendingFinalAssistant("commentary")
+						pendingFinalAssistantIdx = len(inputItems)
+						inputItems = append(inputItems, nil)
+						pendingFinalAssistantDoc = messageDoc
+					} else {
+						inputItems = append(inputItems, messageDoc.Bytes())
+					}
 					contentItems = contentItems[:0]
 				}
 			}
@@ -286,6 +332,7 @@ func convertClaudeRequestToCodexWithOptions(modelName string, inputRawJSON []byt
 				// came from. The internal marker is consumed here and never
 				// forwarded upstream.
 				flushMessage()
+				finalizePendingFinalAssistant("commentary")
 				content := []byte(`{"type":"output_text","text":""}`)
 				content, _ = ojson.SetBytes(content, "text", text)
 				message := []byte(`{"type":"message","role":"assistant","phase":"commentary"}`)
@@ -338,6 +385,7 @@ func convertClaudeRequestToCodexWithOptions(modelName string, inputRawJSON []byt
 				}
 
 				flushMessage()
+				finalizePendingFinalAssistant("commentary")
 				reasoningItem := []byte(`{"type":"reasoning","summary":[],"content":null}`)
 				reasoningItem, _ = ojson.SetBytes(reasoningItem, "encrypted_content", signature)
 				inputItems = append(inputItems, reasoningItem)
@@ -414,6 +462,9 @@ func convertClaudeRequestToCodexWithOptions(modelName string, inputRawJSON []byt
 						flushTurnDiscoveredTools()
 						pendingCommentaryMirror = ""
 						flushMessage()
+						if messageRole == "assistant" {
+							finalizePendingFinalAssistant("commentary")
+						}
 						if id := messageContentResult.Get("id").String(); id != "" {
 							pendingToolUseIDs = append(pendingToolUseIDs, id)
 						}
@@ -428,7 +479,11 @@ func convertClaudeRequestToCodexWithOptions(modelName string, inputRawJSON []byt
 							}
 							_ = functionCallMessageDoc.Set("name", name)
 						}
-						_ = functionCallMessageDoc.Set("arguments", messageContentResult.Get("input").Raw)
+						arguments := strings.TrimSpace(messageContentResult.Get("input").Raw)
+						if arguments == "" {
+							arguments = "{}"
+						}
+						_ = functionCallMessageDoc.Set("arguments", arguments)
 						if modelInput {
 							translatorcommon.PreserveModelInputFieldsDoc(functionCallMessageDoc, messageContentResult, "type", "id", "name", "input", "arguments", "call_id")
 						}
@@ -592,6 +647,7 @@ func convertClaudeRequestToCodexWithOptions(modelName string, inputRawJSON []byt
 				drops.EndTurn(turnSendable)
 			}
 		}
+		finalizePendingFinalAssistant("final_answer")
 
 		if len(pendingSystemReminders) > 0 {
 			inputItems = append(inputItems, pendingSystemReminders...)
@@ -604,7 +660,7 @@ func convertClaudeRequestToCodexWithOptions(modelName string, inputRawJSON []byt
 	if modelInput && !toolsResult.IsArray() && rootResult.Get("tool_choice").Exists() {
 		_ = templateDoc.SetRawBytes("tool_choice", convertClaudeToolChoiceToCodex(rootResult.Get("tool_choice"), toolNameMap, nil, modelInput))
 	}
-	if toolsResult.IsArray() || hasAdditionalTools {
+	if (toolsResult.IsArray() || hasAdditionalTools) && (codex || rootResult.Get("tool_choice").Exists()) {
 		webSearchToolNames := buildClaudeWebSearchToolNameSet(toolsResult)
 		_ = templateDoc.SetRawBytes("tool_choice", convertClaudeToolChoiceToCodex(rootResult.Get("tool_choice"), toolNameMap, webSearchToolNames, modelInput))
 	}
@@ -632,6 +688,10 @@ func convertClaudeRequestToCodexWithOptions(modelName string, inputRawJSON []byt
 				if _, alreadyEmitted := emittedToolNames[name]; alreadyEmitted || forcedToolName == "" || name != forcedToolName {
 					continue
 				}
+			}
+			if !modelInput {
+				toolItems = append(toolItems, convertClaudeFunctionToolToCodex(toolResult, toolNameMap, codex))
+				continue
 			}
 			if kind := toolResult.Get("type").String(); modelInput && kind != "" && kind != "function" {
 				// An explicit native declaration is not a Claude function alias.
@@ -679,13 +739,9 @@ func convertClaudeRequestToCodexWithOptions(modelName string, inputRawJSON []byt
 	}
 
 	// Default to parallel tool calls unless tool_choice explicitly disables them.
-	parallelToolCalls := true
-	if disableParallelToolUse := rootResult.Get("tool_choice.disable_parallel_tool_use"); disableParallelToolUse.Exists() {
-		parallelToolCalls = !disableParallelToolUse.Bool()
+	if disable := rootResult.Get("tool_choice.disable_parallel_tool_use"); disable.Exists() || codex {
+		_ = templateDoc.Set("parallel_tool_calls", !disable.Bool())
 	}
-
-	// Add additional configuration parameters for the Codex API.
-	_ = templateDoc.Set("parallel_tool_calls", parallelToolCalls)
 
 	// Convert Claude thinking budgets and effort to reasoning.effort.
 	reasoningEffort := "medium"
@@ -721,27 +777,38 @@ func convertClaudeRequestToCodexWithOptions(modelName string, inputRawJSON []byt
 	} else if !thinkingConfig.Exists() && effort != "" {
 		reasoningEffort = effort
 	}
-	if reasoningEffort != "" {
+	if reasoningEffort != "" && (codex || rootResult.Get("thinking").Exists() || effort != "") {
 		_ = templateDoc.Set("reasoning.effort", reasoningEffort)
 	}
 	// OpenAI documents reasoning summaries as explicit opt-in output. Leave
 	// reasoning.summary to the source request's canonical summary intent instead
 	// of coupling it to reasoning effort.
-	serviceTier := normalizeCodexServiceTier(rootResult.Get("service_tier"))
+	serviceTier := translatorcommon.NormalizeResponsesServiceTier(rootResult.Get("service_tier"))
+	if codex {
+		serviceTier = translatorcommon.NormalizeCodexServiceTier(rootResult.Get("service_tier"))
+	}
 	if speed := rootResult.Get("speed"); speed.Type == ojson.String && speed.String() == "fast" {
 		serviceTier = "priority"
 	}
 	if serviceTier != "" {
 		_ = templateDoc.Set("service_tier", serviceTier)
 	}
-	_ = templateDoc.Set("stream", true)
-	_ = templateDoc.Set("store", false)
-	includeFields := []string{"reasoning.encrypted_content"}
-	if hasWebSearchTool {
-		includeFields = append(includeFields, "web_search_call.action.sources")
-	}
-	if !modelInput {
-		_ = templateDoc.Set("include", includeFields)
+	_ = templateDoc.Set("stream", codex || stream)
+	if codex {
+		_ = templateDoc.Set("store", false)
+		includeFields := []string{"reasoning.encrypted_content"}
+		if hasWebSearchTool {
+			includeFields = append(includeFields, "web_search_call.action.sources")
+		}
+		if !modelInput {
+			_ = templateDoc.Set("include", includeFields)
+		}
+	} else {
+		for _, key := range []string{"temperature", "top_p"} {
+			if value := rootResult.Get(key); value.Exists() {
+				_ = templateDoc.SetRawBytes(key, []byte(value.Raw))
+			}
+		}
 	}
 
 	// Map Claude output_config.format to Codex Responses text.format.
@@ -776,19 +843,6 @@ func convertClaudeRequestToCodexWithOptions(modelName string, inputRawJSON []byt
 	}
 
 	return templateDoc.Bytes(), drops.Err()
-}
-
-func normalizeCodexServiceTier(result ojson.Result) string {
-	if !result.Exists() || result.Type != ojson.String {
-		return ""
-	}
-
-	switch strings.ToLower(strings.TrimSpace(result.String())) {
-	case "fast", "priority":
-		return "priority"
-	default:
-		return ""
-	}
 }
 
 // shortenCodexCallIDIfNeeded keeps Claude tool IDs within the OpenAI Responses
@@ -966,7 +1020,7 @@ func buildShortNameMap(names []string) map[string]string {
 	return m
 }
 
-func convertClaudeFunctionToolToCodex(toolResult ojson.Result, toolNameMap map[string]string) []byte {
+func convertClaudeFunctionToolToCodex(toolResult ojson.Result, toolNameMap map[string]string, codex bool) []byte {
 	toolDoc := ojson.NewDocString(toolResult.Raw)
 	if toolResult.Get("type").Type != ojson.String || toolResult.Get("type").String() != "function" {
 		_ = toolDoc.Set("type", "function")
@@ -994,7 +1048,7 @@ func convertClaudeFunctionToolToCodex(toolResult ojson.Result, toolNameMap map[s
 	if ojson.GetBytesNoCopy([]byte(normalizedParams), "$schema").Exists() {
 		_ = toolDoc.Delete("parameters.$schema")
 	}
-	if toolResult.Get("strict").Type != ojson.False {
+	if strict := toolResult.Get("strict").Type; strict != ojson.False && (codex || strict != ojson.True) {
 		_ = toolDoc.Set("strict", false)
 	}
 	return toolDoc.Bytes()
@@ -1023,7 +1077,7 @@ func ensureClaudeDeclaredToolsIndexed(toolsResult ojson.Result, declaredToolsByN
 
 // convertClaudeSystemAdditionalTools converts mid-conversation tool_addition blocks
 // inside a role=system message into a Responses additional_tools input item.
-func convertClaudeSystemAdditionalTools(content, toolsResult ojson.Result, declaredToolsByName *map[string]ojson.Result, declaredToolsIndexed *bool, toolNameMap map[string]string, emittedToolNames map[string]struct{}) ([]byte, bool) {
+func convertClaudeSystemAdditionalTools(content, toolsResult ojson.Result, declaredToolsByName *map[string]ojson.Result, declaredToolsIndexed *bool, toolNameMap map[string]string, emittedToolNames map[string]struct{}, codex bool) ([]byte, bool) {
 	if !content.IsArray() {
 		return nil, false
 	}
@@ -1087,7 +1141,7 @@ func convertClaudeSystemAdditionalTools(content, toolsResult ojson.Result, decla
 		if emittedToolNames != nil {
 			emittedToolNames[origName] = struct{}{}
 		}
-		converted := convertClaudeFunctionToolToCodex(def, toolNameMap)
+		converted := convertClaudeFunctionToolToCodex(def, toolNameMap, codex)
 		if indexByName == nil {
 			indexByName = make(map[string]int)
 		}

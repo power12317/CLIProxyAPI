@@ -320,47 +320,6 @@ func TestGinLogrusLoggerPrintsBothTurnStateLengths(t *testing.T) {
 	}
 }
 
-func TestGinLogrusLoggerHealthProbeStatus(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	logger := log.StandardLogger()
-	previousHooks := logger.ReplaceHooks(make(log.LevelHooks))
-	previousLevel := logger.GetLevel()
-	hook := logtest.NewLocal(logger)
-	logger.SetLevel(log.InfoLevel)
-	t.Cleanup(func() { logger.ReplaceHooks(previousHooks); logger.SetLevel(previousLevel) })
-	for _, tc := range []struct {
-		name, method, path string
-		status             int
-		wantLog            bool
-	}{
-		{"get_ok", "GET", "/healthz", 200, false},
-		{"head_ok", "HEAD", "/healthz", 200, false},
-		{"success_boundary", "GET", "/healthz", 299, false},
-		{"redirect", "GET", "/healthz", 300, true},
-		{"client_error", "GET", "/healthz", 400, true},
-		{"server_error", "HEAD", "/healthz", 503, true},
-		{"similar_path", "GET", "/healthz-extra", 200, true},
-		{"other_method", "POST", "/healthz", 200, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			engine := gin.New()
-			engine.Use(GinLogrusLogger())
-			// Simulate an early global middleware response before route handlers run.
-			engine.Use(func(c *gin.Context) { c.AbortWithStatus(tc.status) })
-			engine.Handle(tc.method, tc.path, func(c *gin.Context) { t.Error("aborted request reached route handler") })
-			hook.Reset()
-			recorder := httptest.NewRecorder()
-			engine.ServeHTTP(recorder, httptest.NewRequest(tc.method, tc.path, nil))
-			if recorder.Code != tc.status {
-				t.Fatalf("status = %d, want %d", recorder.Code, tc.status)
-			}
-			if got := len(hook.AllEntries()) > 0; got != tc.wantLog {
-				t.Errorf("access log present = %v, want %v", got, tc.wantLog)
-			}
-		})
-	}
-}
-
 func TestGinLogrusLoggerEscapesEncodedNewlineInPath(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	logger := log.StandardLogger()
@@ -441,5 +400,76 @@ func TestGinLogrusLoggerRedactsV8OAuthQueries(t *testing.T) {
 		if strings.Contains(entries[0].Message, "secret") || strings.Contains(entries[0].Message, "?") {
 			t.Fatal("OAuth callback or state leaked into access log")
 		}
+	}
+}
+
+func TestGinLogrusLoggerHealthProbeStatus(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	logger := log.StandardLogger()
+	previousHooks := logger.ReplaceHooks(make(log.LevelHooks))
+	previousLevel := logger.GetLevel()
+	hook := logtest.NewLocal(logger)
+	logger.SetLevel(log.InfoLevel)
+	t.Cleanup(func() { logger.ReplaceHooks(previousHooks); logger.SetLevel(previousLevel) })
+	for _, tc := range []struct {
+		name, method, path string
+		status             int
+		wantLog            bool
+	}{
+		{"get_ok", "GET", "/healthz", 200, false},
+		{"head_ok", "HEAD", "/healthz", 200, false},
+		{"success_boundary", "GET", "/healthz", 299, false},
+		{"redirect", "GET", "/healthz", 300, true},
+		{"client_error", "GET", "/healthz", 400, true},
+		{"server_error", "HEAD", "/healthz", 503, true},
+		{"similar_path", "GET", "/healthz-extra", 200, true},
+		{"other_method", "POST", "/healthz", 200, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine := gin.New()
+			engine.Use(GinLogrusLogger())
+			// Simulate an early global middleware response before route handlers run.
+			engine.Use(func(c *gin.Context) { c.AbortWithStatus(tc.status) })
+			engine.Handle(tc.method, tc.path, func(c *gin.Context) { t.Error("aborted request reached route handler") })
+			hook.Reset()
+			recorder := httptest.NewRecorder()
+			engine.ServeHTTP(recorder, httptest.NewRequest(tc.method, tc.path, nil))
+			if recorder.Code != tc.status {
+				t.Fatalf("status = %d, want %d", recorder.Code, tc.status)
+			}
+			if got := len(hook.AllEntries()) > 0; got != tc.wantLog {
+				t.Errorf("access log present = %v, want %v", got, tc.wantLog)
+			}
+		})
+	}
+}
+
+func TestGinLogrusLoggerOmitsGoogleUltraCallbackQuery(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	logger := log.StandardLogger()
+	previousHooks := logger.ReplaceHooks(make(log.LevelHooks))
+	previousLevel := logger.GetLevel()
+	hook := logtest.NewLocal(logger)
+	logger.SetLevel(log.InfoLevel)
+	t.Cleanup(func() { logger.ReplaceHooks(previousHooks); logger.SetLevel(previousLevel) })
+
+	engine := gin.New()
+	engine.Use(GinLogrusLogger())
+	engine.GET("/google-ultra/callback", func(c *gin.Context) {
+		c.Status(http.StatusOK)
+	})
+
+	recorder := httptest.NewRecorder()
+	engine.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/google-ultra/callback?code=secret-auth-code&state=secret-state-token", nil))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", recorder.Code)
+	}
+	entries := hook.AllEntries()
+	if len(entries) == 0 {
+		t.Fatal("expected access log entry")
+	}
+	msg := entries[len(entries)-1].Message
+	if strings.Contains(msg, "secret-auth-code") || strings.Contains(msg, "secret-state-token") || strings.Contains(msg, "?") {
+		t.Fatalf("callback access log leaked query parameters: %q", msg)
 	}
 }

@@ -45,8 +45,8 @@ func TestCodexPlanAOutboundHeaders(t *testing.T) {
 			{name: "credential_override", configuredUA: "configured-ua", credentialUA: "credential-ua", hintOverride: "custom-route"},
 			{name: "model_override", credentialUA: "credential-ua", modelUA: "model-ua", hintOverride: "custom-route", modelHint: "model-route"},
 			{name: "final_payload_tier", tier: "priority", overrideTier: "ultrafast", wantTier: "ultrafast"},
-			{name: "final_payload_default_omitted", tier: "priority", overrideTier: "default"},
-			{name: "final_payload_auto_omitted", overrideTier: "auto"},
+			{name: "final_payload_default_preserved", tier: "priority", overrideTier: "default", wantTier: "default"},
+			{name: "final_payload_auto_preserved", overrideTier: "auto", wantTier: "auto"},
 		} {
 			t.Run(transport+"/"+tc.name, func(t *testing.T) {
 				type capture struct {

@@ -39,6 +39,12 @@ func TestCodexRuntimeKeepsFileCredentialAndModelsAcrossModeChanges(t *testing.T)
 			for _, enabled := range []bool{false, true, false} {
 				cfg.Codex.Runtime.Enabled = enabled
 				data := []byte(fmt.Sprintf(`{"type":"codex","email":"account@example.com","access_token":"synthetic","refresh_token":"synthetic","account_id":"account","prefix":"existing","plan_type":%q,"codex_cli":{"enabled":%t}}`, plan, enabled))
+				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, data, 0600); err != nil {
+					t.Fatal(err)
+				}
 				auths, err := synthesizer.SynthesizeAuthFile(&synthesizer.SynthesisContext{Config: cfg, AuthDir: dir, Now: time.Unix(1234, 0)}, path, data)
 				if err != nil || len(auths) != 1 {
 					t.Fatalf("enabled=%t: synthesis error %v, count %d", enabled, err, len(auths))

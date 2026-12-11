@@ -221,6 +221,7 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 		TurnStateLen:          turnStateLen,
 		RequestTurnStateLen:   record.RequestTurnStateLen,
 		ResponseTurnStateLen:  record.ResponseTurnStateLen,
+		Measurements:          usageDetail.MeasurementSlice(),
 	})
 	if err != nil {
 		return
@@ -277,6 +278,7 @@ type queuedUsageDetail struct {
 	TurnStateLen          string                      `json:"turn_state_len,omitempty"`
 	RequestTurnStateLen   int                         `json:"request_turn_state_len,omitempty"`
 	ResponseTurnStateLen  int                         `json:"response_turn_state_len,omitempty"`
+	Measurements          []coreusage.Measurement     `json:"measurements,omitempty"`
 }
 
 type requestDetail struct {

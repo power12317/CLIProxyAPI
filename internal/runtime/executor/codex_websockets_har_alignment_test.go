@@ -135,6 +135,10 @@ func TestCodexWebsocketHeartbeatRefreshesReadDeadline(t *testing.T) {
 			if pooled {
 				session = &codexWebsocketSession{sessionID: t.Name(), conn: client, connCloser: newWebsocketConnectionCloser(client)}
 				session.configureConn(client)
+				session.activate(client)
+				for len(spy.deadlines) > 0 {
+					<-spy.deadlines
+				}
 			} else {
 				configureRawCodexWebsocketConn(client, "fixture", server.URL)
 			}

@@ -63,11 +63,12 @@ func ensureCodexResponsesLiteMirror(body []byte, headers http.Header) []byte {
 	return updated
 }
 
-func codexShouldStripImageGeneration(cfg *config.Config, requestPath string) bool {
-	mode := config.DisableImageGenerationOff
-	if cfg != nil {
-		mode = cfg.DisableImageGeneration
+func codexShouldStripImageGeneration(cfg *config.Config, requestPath string, auths ...*cliproxyauth.Auth) bool {
+	var auth *cliproxyauth.Auth
+	if len(auths) > 0 {
+		auth = auths[0]
 	}
+	mode := helps.ResolveCodexDisableImageGenerationMode(cfg, auth)
 	switch mode {
 	case config.DisableImageGenerationAll:
 		return true
@@ -93,25 +94,26 @@ func applyCodexImageGenerationPolicy(body []byte, baseModel string, auth *clipro
 	return applyCodexImageGenerationPolicyWithInjection(body, baseModel, auth, cfg, headers, requestPath, official, true, originalRequests...)
 }
 
-func applyCodexImageGenerationPolicyWithoutInjection(body []byte, cfg *config.Config, requestPath string) []byte {
-	if codexShouldStripImageGeneration(cfg, requestPath) {
+func applyCodexImageGenerationPolicyWithoutInjection(body []byte, cfg *config.Config, requestPath string, auths ...*cliproxyauth.Auth) []byte {
+	if codexShouldStripImageGeneration(cfg, requestPath, auths...) {
 		return stripCodexImageGenerationTools(body)
 	}
 	return body
 }
 
 func applyCodexImageGenerationPolicyWithInjection(body []byte, baseModel string, auth *cliproxyauth.Auth, cfg *config.Config, headers http.Header, requestPath string, official, allowInjection bool, originalRequests ...[]byte) ([]byte, error) {
-	if cfg != nil && cfg.DisableImageGeneration == config.DisableImageGenerationPassthrough {
+	mode := helps.ResolveCodexDisableImageGenerationMode(cfg, auth)
+	if mode == config.DisableImageGenerationPassthrough {
 		return body, nil
 	}
-	stripImages := codexShouldStripImageGeneration(cfg, requestPath)
+	stripImages := codexShouldStripImageGeneration(cfg, requestPath, auth)
 	if stripImages {
 		body = stripCodexImageGenerationTools(body)
 	}
 	if !allowInjection {
 		return body, nil
 	}
-	injectImages := !stripImages && (cfg == nil || cfg.DisableImageGeneration == config.DisableImageGenerationOff) && !isCodexFreePlanAuth(auth) && !strings.HasSuffix(baseModel, "spark")
+	injectImages := !stripImages && mode == config.DisableImageGenerationOff && !isCodexFreePlanAuth(auth) && !strings.HasSuffix(baseModel, "spark")
 	if codexResponsesLiteBodyMode(body, headers) {
 		// Keep hosted images intact for the official final-payload capability check.
 		// Do not convert them into client tools or inject a replacement image tool.
