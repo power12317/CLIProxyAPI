@@ -1,13 +1,13 @@
 package models
 
 import (
-	"encoding/json"
 	"testing"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 )
 
-func TestAstraDefaultLowAcrossCatalogRefreshAndThinkingOverrides(t *testing.T) {
+func TestAstraOfficialDefaultAcrossCatalogRefreshAndThinkingOverrides(t *testing.T) {
 	original, revision := registry.GetCodexClientModelsSnapshot()
 	t.Cleanup(func() {
 		codexClientModelTemplatesMu.Lock()
@@ -51,7 +51,7 @@ func TestAstraDefaultLowAcrossCatalogRefreshAndThinkingOverrides(t *testing.T) {
 			})
 			defer reg.UnregisterClient(t.Name())
 			response := BuildResponseForClient(reg.GetAvailableModels("openai"), reg.GetModelProviders, false, "0.156.1")
-			want := map[string]string{"gpt-6-astra": "low", "custom-astra": "low", "astra-no-low": "high", "gpt-6-sol": "medium"}
+			want := map[string]string{"gpt-6-astra": "medium", "custom-astra": "medium", "astra-no-low": "high", "gpt-6-sol": "medium"}
 			seen := make(map[string]bool)
 			for _, model := range response["models"].([]map[string]any) {
 				id := stringModelValue(model, "slug")

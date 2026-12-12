@@ -40,7 +40,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 	ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options,
 	sess *codexWebsocketSession, conn *websocket.Conn, readCh chan codexWebsocketRead,
 	input <-chan cliproxyexecutor.WebsocketInput, initial *codexWebsocketPrepared,
-	initialReporter *helps.UsageReporter, headers http.Header, unlock func(),
+	initialReporter *helps.UsageReporter, effortUpdate string, headers http.Header, unlock func(),
 ) *cliproxyexecutor.StreamResult {
 	streamCtx, cancel := context.WithCancel(ctx)
 	connectionNode := sess.oaiLBNodeFor(conn)
@@ -996,7 +996,8 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					currentSessionReceipt = pending[0].sessionReceipt
 					currentSessionReceipt.Observe(payload)
 				}
-				automaticActive = !firstResponse && len(pending) == 0
+				automatic := !firstResponse && len(pending) == 0
+				automaticActive = automatic
 				if len(pending) > 0 {
 					current, pending = pending[0], pending[1:]
 				}
@@ -1019,16 +1020,20 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				}
 				snapshot.clientBody = snapshotDoc.Bytes()
 				storeResponseSettingsLocked(responseID, &snapshot)
-				wasFirstResponse := firstResponse
 				firstResponse = false
 				responseActive = true
 				releaseSteeringSettings(parent)
 				metadataMu.Unlock()
 				wakeWriter()
-				if !wasFirstResponse {
+				if !establishing {
 					reporter = helps.NewExecutorUsageReporter(followupCtx, e, req.Model, auth)
 					reporter.SetOaiLBNode(connectionNode)
-					reporter.SetTranslatedReasoningEffort(current.clientBody, current.to.String())
+					reporter.SetCodexWebsocketMetadata(current.clientBody)
+					if automatic {
+						effortUpdate = reporter.InheritCodexEffort(sess.parentEffort(parent))
+					} else {
+						effortUpdate = sess.inheritEffort(reporter, current.clientBody)
+					}
 					reporter.SetCodexFastMode(e.cfg)
 					reporter.StartResponseTTFT()
 				}
@@ -1133,7 +1138,8 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				if len(pending) > 0 && !currentFailure && !ambiguous {
 					eventPrepared, pending = pending[0], pending[1:]
 					eventReporter = helps.NewExecutorUsageReporter(followupCtx, e, req.Model, auth)
-					eventReporter.SetTranslatedReasoningEffort(eventPrepared.clientBody, eventPrepared.to.String())
+					eventReporter.SetCodexWebsocketMetadata(eventPrepared.clientBody)
+					sess.inheritEffort(eventReporter, eventPrepared.clientBody)
 					terminalDeliveryPending = true
 					eventReporter.SetOaiLBNode(connectionNode)
 					eventReporter.SetCodexFastMode(e.cfg)
@@ -1228,6 +1234,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				automaticActive = false
 				terminalDeliveryPending = true
 				metadataMu.Unlock()
+				sess.rememberEffort(payload, effortUpdate)
 				payload = normalizeCodexWebsocketCompletion(payload)
 				if !current.preserveNativeOutput {
 					payload = patchCodexCompletedOutput(payload, outputItems, outputFallback)
