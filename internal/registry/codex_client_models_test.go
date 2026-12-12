@@ -34,7 +34,7 @@ func TestEmbeddedCodexClientModelsCatalogIsValid(t *testing.T) {
 	}
 }
 
-func TestEmbeddedCodexClientModelsCatalogOmitsAudioForGPT62SolAndGPT55(t *testing.T) {
+func TestEmbeddedCodexClientModelsCatalogMatchesOfficialModalities(t *testing.T) {
 	data, _ := GetCodexClientModelsSnapshot()
 	var payload codexClientModelsPayload
 	if err := json.Unmarshal(data, &payload); err != nil {
@@ -48,14 +48,17 @@ func TestEmbeddedCodexClientModelsCatalogOmitsAudioForGPT62SolAndGPT55(t *testin
 		}
 	}
 
-	for _, slug := range []string{"gpt-6.2-sol", "gpt-5.5"} {
+	for slug, want := range map[string][]any{
+		"gpt-6.2-sol": {"text", "image"},
+		"gpt-5.5":     {"text", "image", "audio"},
+	} {
 		model, exists := bySlug[slug]
 		if !exists {
 			t.Fatalf("embedded catalog missing %s", slug)
 		}
 		mods, ok := model["input_modalities"].([]any)
-		if !ok || len(mods) != 2 || mods[0] != "text" || mods[1] != "image" {
-			t.Fatalf("embedded %s input_modalities = %#v, want [text image]", slug, model["input_modalities"])
+		if !ok || !reflect.DeepEqual(mods, want) {
+			t.Fatalf("embedded %s input_modalities = %#v, want %v", slug, model["input_modalities"], want)
 		}
 	}
 }
@@ -293,8 +296,8 @@ func TestRefreshOnlyRestoresKnownLegacyGPT55(t *testing.T) {
 		snapshot := GetCodexClientModelsJSON()
 		got := ojson.GetBytesNoCopy(snapshot, query)
 		if updated {
-			if !got.Get("new_remote_field").Bool() || got.Get("context_window").Int() != 272000 || got.Get("default_reasoning_level").String() != "low" {
-				t.Fatal("an updated remote gpt-5.5 was replaced or lost its fork default")
+			if !got.Get("new_remote_field").Bool() || got.Get("context_window").Int() != 272000 || got.Get("default_reasoning_level").String() != model.Get("default_reasoning_level").String() {
+				t.Fatal("an updated remote gpt-5.5 was replaced or lost its official default")
 			}
 		} else {
 			// Formatting can change in a document update. Compare all fields.

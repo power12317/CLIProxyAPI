@@ -6,7 +6,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 )
 
-func TestCodexForkDefaultsSurviveCatalogRefresh(t *testing.T) {
+func TestCodexOfficialDefaultsSurviveCatalogRefresh(t *testing.T) {
 	original, _ := GetCodexClientModelsSnapshot()
 	t.Cleanup(func() {
 		if _, err := loadCodexClientModelsFromBytes(original, "cleanup"); err != nil {
@@ -29,10 +29,7 @@ func TestCodexForkDefaultsSurviveCatalogRefresh(t *testing.T) {
 	}
 	first, revision := GetCodexClientModelsSnapshot()
 	for _, model := range ojson.GetBytes(first, "models").Array() {
-		want := "low"
-		if model.Get("slug").String() == "unrelated-model" {
-			want = "medium"
-		}
+		want := "medium"
 		if model.Get("default_reasoning_level").String() != want {
 			t.Fatalf("unexpected default: %s", model.Raw)
 		}

@@ -2229,7 +2229,7 @@ func TestModelsWithClientVersionReturnsCodexCatalog(t *testing.T) {
 	if !ok || !hasCodexServiceTier(serviceTiers, "priority") {
 		t.Fatalf("expected gpt-5.5 priority service tier, got %#v", gpt55["service_tiers"])
 	}
-	if gpt55["default_reasoning_level"] != "low" || gpt55["node_repl_auto_review_required"] != true || gpt55["supported_in_api"] != true {
+	if gpt55["default_reasoning_level"] != "medium" || gpt55["node_repl_auto_review_required"] != true || gpt55["supported_in_api"] != true {
 		t.Fatalf("unexpected gpt-5.5 catalog: default=%v review=%v api=%v", gpt55["default_reasoning_level"], gpt55["node_repl_auto_review_required"], gpt55["supported_in_api"])
 	}
 	if custom == nil {
@@ -3136,6 +3136,58 @@ func TestUpdateClientsContext_AntigravityConnectionPoolPurgesTransports(t *testi
 
 	if got := executor.AntigravityTransportsLen(); got != 0 {
 		t.Fatalf("AntigravityTransportsLen() after reload = %d, want 0", got)
+	}
+}
+
+func TestUpdateClientsContext_MetaConnectionPoolPurgesTransports(t *testing.T) {
+	server := newTestServer(t)
+
+	enabled := true
+	disabled := false
+
+	cfg1 := *server.cfg
+	cfg1.Meta.ConnectionPool.Enabled = &enabled
+	cfg1.Meta.ConnectionPool.IdleConnTimeout = "90s"
+	server.oldConfigYaml, _ = yaml.Marshal(&cfg1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	testAuth := &auth.Auth{
+		ID:       "hot-reload-meta-auth",
+		Provider: "meta",
+		Attributes: map[string]string{
+			"base_url": srv.URL,
+			"api_key":  "LLM|hot-reload-meta-token",
+		},
+	}
+	exec := executor.NewMetaExecutor(&cfg1)
+	req, errReq := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/muse-code/config", nil)
+	if errReq != nil {
+		t.Fatalf("NewRequestWithContext() error = %v", errReq)
+	}
+	resp, errDo := exec.HttpRequest(context.Background(), testAuth, req)
+	if errDo != nil {
+		t.Fatalf("HttpRequest() error = %v", errDo)
+	}
+	_ = resp.Body.Close()
+
+	if runtimehelps.MetaTransportsLen() == 0 {
+		t.Fatal("expected Meta transports to be cached before hot reload")
+	}
+
+	cfg2 := cfg1
+	cfg2.Meta.ConnectionPool.Enabled = &disabled
+	cfg2.Meta.ConnectionPool.IdleConnTimeout = "30s"
+
+	if ok := server.UpdateClientsContext(context.Background(), &cfg2); !ok {
+		t.Fatal("UpdateClientsContext returned false")
+	}
+
+	if got := runtimehelps.MetaTransportsLen(); got != 0 {
+		t.Fatalf("MetaTransportsLen() after reload = %d, want 0", got)
 	}
 }
 
