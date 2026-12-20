@@ -20,6 +20,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexstatus"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexvideo"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
@@ -1085,9 +1086,23 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		incremental := previousResponseID != "" || frame.Get("type").String() == wsRequestTypeAppend
 		marker, ambiguousInstructions := cliproxyexecutor.SessionInstructionMarker(frame)
 		markedInstructions := marker.Exists()
+		var videoFrame, previousVideo bool
+		if h.videoEnabled() {
+			_, videoFrame, _ = codexvideo.Reference(payload)
+			if incremental {
+				_, previousVideo, _ = codexvideo.Reference(lastRequest)
+				previousVideo = previousVideo || h.videos.VideoParent(c, previousResponseID)
+			}
+		}
 		managedDelta := incremental && (markedInstructions || managedInstructionHistory)
 		if ambiguousInstructions || ((markedInstructions || managedDelta) && !cliproxyexecutor.UniqueSessionInstructionFields(frame, "type", "previous_response_id", "instructions", "input")) {
 			errMsg = &interfaces.ErrorMessage{StatusCode: http.StatusBadRequest, Error: errors.New("ambiguous session instructions payload")}
+		} else if incremental && (videoFrame || previousVideo) {
+			errMsg = &interfaces.ErrorMessage{StatusCode: http.StatusConflict, Error: errors.New("video continuation requires the full conversation and file reference without previous_response_id")}
+		} else if videoFrame && !isPrewarm && frame.Get("type").String() == wsRequestTypeCreate {
+			// Reusing a full video transcript must not append the old attachment a second time.
+			requestJSON, updatedLastRequest, errMsg = normalizeResponseCreateTranscriptReplacement(payload, lastRequest)
+
 		} else if (managedDelta || markedInstructions) && !isPrewarm && pendingPrewarmID == "" {
 			// Preserve the actual delta. A reconstructed transcript cannot prove its parent.
 			requestJSON, errMsg = normalizeResponsesWebsocketPassthroughRequest(payload, requestModelName)
@@ -1362,7 +1377,14 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			activeTurnDisconnect.Store(turnDisconnectState)
 			var dataChan <-chan []byte
 			var errChan <-chan *interfaces.ErrorMessage
-			if h != nil && h.HasSchedulerContinuity() {
+			videoCtx, videoErr := h.videoContext(cliCtx, c, requestJSON)
+			cliCtx = videoCtx
+			if videoErr != nil {
+				failures := make(chan *interfaces.ErrorMessage, 1)
+				failures <- videoErr
+				close(failures)
+				errChan = failures
+			} else if h != nil && h.HasSchedulerContinuity() {
 				cliCtx = cliproxyexecutor.WithContinuityWaitObserver(cliCtx, responsesWebsocketContinuityObserver{setActive: setContinuityWaitActive})
 				dataChan, _, errChan = h.ExecuteStreamWithAuthManager(cliCtx, h.HandlerType(), modelName, requestJSON, "")
 			} else {
@@ -1412,7 +1434,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 					return false
 				}
 				if !requestRequiresCurrentUpstreamWebsocket {
-					if retriedPinnedFailover || downstreamCommitted.Load() {
+					if videoErr != nil || codexvideo.Active(cliCtx) || retriedPinnedFailover || downstreamCommitted.Load() {
 						return false
 					}
 					if h != nil && h.AuthManager != nil && errMsg != nil && errMsg.Error != nil {
@@ -1619,6 +1641,9 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				}
 			}
 			lastResponseID = strings.TrimSpace(completedResponseID)
+			if codexvideo.Active(cliCtx) {
+				h.videos.RememberResponse(c, lastResponseID)
+			}
 			lastResponsePendingToolCallIDs = append([]string(nil), completedPendingToolCallIDs...)
 			if forceBridge && upstreamMode != responsesWebsocketUpstreamModeRuntime && len(lastRequest)+len(lastResponseOutput) > 8<<20 {
 				lastRequest = nil

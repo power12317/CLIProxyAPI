@@ -49,6 +49,7 @@ func convertOpenAIRequestToResponses(modelName string, inputRawJSON []byte, stre
 	modelInput := len(modelInputs) > 0 && modelInputs[0]
 	rawJSON := inputRawJSON
 	var drops translatorcommon.UserTurnDrops
+	var unsupportedPartErr error
 	root := util.ParseGJSONBytesNoCopy(rawJSON)
 	tools := root.Get("tools")
 	toolResults := tools.Array()
@@ -371,6 +372,10 @@ func convertOpenAIRequestToResponses(modelName string, inputRawJSON []byte, stre
 									drops.Drop(t)
 								}
 							}
+						case "video_url":
+							if role == "user" && unsupportedPartErr == nil {
+								unsupportedPartErr = &translatorcommon.UnsupportedPartError{Type: t}
+							}
 						default:
 							if modelInput {
 								contentItems = append(contentItems, []byte(it.Raw))
@@ -381,6 +386,9 @@ func convertOpenAIRequestToResponses(modelName string, inputRawJSON []byte, stre
 				}
 				if role == "user" {
 					drops.EndTurn(turnSendable)
+					if unsupportedPartErr == nil {
+						unsupportedPartErr = drops.Err()
+					}
 				}
 
 				// Don't emit empty assistant messages when only tool_calls
@@ -702,6 +710,9 @@ func convertOpenAIRequestToResponses(modelName string, inputRawJSON []byte, stre
 		if !root.Get("include").Exists() {
 			_ = outDoc.Delete("include")
 		}
+	}
+	if unsupportedPartErr != nil {
+		return outDoc.Bytes(), unsupportedPartErr
 	}
 	return outDoc.Bytes(), drops.Err()
 }

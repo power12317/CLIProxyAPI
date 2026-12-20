@@ -21,6 +21,8 @@ import (
 	"github.com/gin-gonic/gin"
 	multiagentv2 "github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/optimize-multi-agent-v2"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexvideo"
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	. "github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/httpwire"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
@@ -63,6 +65,7 @@ func flushResponsesSSE(w http.ResponseWriter) error {
 }
 
 type responsesSSEFramer struct {
+	videoCompleted       func(string)
 	pending              []byte
 	nextFramePrefix      []byte
 	nextFieldSuffix      []byte
@@ -334,6 +337,9 @@ func (f *responsesSSEFramer) repairFrame(frame []byte) []byte {
 	case "response.output_item.done":
 		f.recordOutputItem(payload)
 	case "response.completed":
+		if f.videoCompleted != nil {
+			f.videoCompleted(ojson.GetBytesNoCopy(payload, "response.id").String())
+		}
 		repaired := f.repairCompletedPayload(payload)
 		if !bytes.Equal(repaired, payload) {
 			return responsesSSEFrameWithData(frame, repaired)
@@ -864,6 +870,7 @@ func responsesSSEDataEndsInsideJSONString(chunk []byte) bool {
 type OpenAIResponsesAPIHandler struct {
 	*handlers.BaseAPIHandler
 	AccessManager *sdkaccess.Manager
+	videos        *codexvideo.Store
 }
 
 // NewOpenAIResponsesAPIHandler creates a new OpenAIResponses API handlers instance.
@@ -877,6 +884,7 @@ type OpenAIResponsesAPIHandler struct {
 func NewOpenAIResponsesAPIHandler(apiHandlers *handlers.BaseAPIHandler) *OpenAIResponsesAPIHandler {
 	return &OpenAIResponsesAPIHandler{
 		BaseAPIHandler: apiHandlers,
+		videos:         codexvideo.NewStore(),
 	}
 }
 
@@ -928,6 +936,7 @@ func (h *OpenAIResponsesAPIHandler) prepareCodexMultiAgentV2ToolsDoc(c *gin.Cont
 		requestHeaders,
 		cfg.Client.Codex.OptimizeMultiAgentV2,
 		homeEnabled,
+		cfg.Client.Codex.ExtraUserAgents...,
 	)
 	if prepared && c != nil {
 		c.Set(multiagentv2.CodexMultiAgentV2ToolsPreparedContextKey, true)
@@ -1007,6 +1016,9 @@ func (h *OpenAIResponsesAPIHandler) Responses(c *gin.Context) {
 		return
 	}
 
+	if h.handleVideo(c, rawJSON) {
+		return
+	}
 	rawJSON = h.prepareCodexRequestPayload(c, rawJSON)
 	rawJSON = h.prepareCodexMultiAgentV2Tools(c, rawJSON)
 	rawJSON = h.prepareCodexOrphanDelegation(c, rawJSON)
@@ -1110,7 +1122,7 @@ func (h *OpenAIResponsesAPIHandler) handleNonStreamingResponse(c *gin.Context, r
 // Parameters:
 //   - c: The Gin context containing the HTTP request and response
 //   - rawJSON: The raw JSON bytes of the OpenAIResponses-compatible request
-func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, rawJSON []byte) {
+func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, rawJSON []byte, videoCtx ...context.Context) {
 	// Get the http.Flusher interface to manually flush the response.
 	flusher, ok := c.Writer.(http.Flusher)
 	if !ok {
@@ -1125,7 +1137,11 @@ func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, rawJ
 
 	// New core execution path
 	modelName := strings.Clone(ojson.GetBytesNoCopy(rawJSON, "model").String())
-	deliveryCtx, finishDelivery := usage.WithStreamDelivery(context.Background())
+	parent := context.Background()
+	if len(videoCtx) > 0 {
+		parent = videoCtx[0]
+	}
+	deliveryCtx, finishDelivery := usage.WithStreamDelivery(parent)
 	defer finishDelivery(context.Canceled)
 	cliCtx, cancelExecution := h.GetContextWithCancel(h, c, deliveryCtx)
 	cliCancel := func(err error) {
@@ -1173,12 +1189,15 @@ func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, rawJ
 	waitKeepAliveC, canWriteWaitKeepAlive, stopWaitKeepAlive := h.StartContinuityWaitKeepAliveForPeek(c, keepAliveC)
 	defer stopWaitKeepAlive()
 
-	isCodexClient := isCodexResponsesClientRequest(c)
+	isCodexClient := isCodexResponsesClientRequest(c, h.codexExtraUserAgents()...)
 	failureEvent := "error"
 	if isCodexClient {
 		failureEvent = "response.failed"
 	}
 	framer := &responsesSSEFramer{failureEvent: failureEvent, isCodexClient: isCodexClient, canComplete: func() bool { return usage.StreamDeliverySupported(cliCtx) }}
+	if codexvideo.Active(cliCtx) {
+		framer.videoCompleted = func(id string) { h.videos.RememberResponse(c, id) }
+	}
 	var initialOutput bytes.Buffer
 
 	// Peek at the first complete SSE data frame.
@@ -1322,16 +1341,27 @@ func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, rawJ
 	}
 }
 
+func (h *OpenAIResponsesAPIHandler) codexExtraUserAgents() []string {
+	if h == nil {
+		return nil
+	}
+	if cfg := h.CurrentConfig(); cfg != nil {
+		return cfg.Client.Codex.ExtraUserAgents
+	}
+	return nil
+}
+
 // isCodexResponsesClientRequest reports whether the request originates from a Codex client,
-// including launches with a custom originator that still send Codex-specific headers.
-func isCodexResponsesClientRequest(c *gin.Context) bool {
+// including configured extra User-Agents or launches with a custom originator that still
+// send Codex-specific headers.
+func isCodexResponsesClientRequest(c *gin.Context, extraUserAgents ...string) bool {
 	if c == nil || c.Request == nil {
 		return false
 	}
 	if c.GetBool("codex_native_responses_body") {
 		return true
 	}
-	if multiagentv2.IsCodexClientUserAgent(c.GetHeader("User-Agent")) {
+	if multiagentv2.IsCodexClientUserAgent(c.GetHeader("User-Agent"), extraUserAgents...) {
 		return true
 	}
 
@@ -1339,7 +1369,7 @@ func isCodexResponsesClientRequest(c *gin.Context) bool {
 	case "codex desktop", "codex-tui", "codex_cli_rs":
 		return true
 	default:
-		if strings.HasPrefix(originator, "codex desktop/") || strings.HasPrefix(originator, "codex-tui/") || strings.HasPrefix(originator, "codex_cli_rs/") {
+		if strings.HasPrefix(originator, "codex desktop/") || strings.HasPrefix(originator, "codex-tui/") || strings.HasPrefix(originator, "codex_cli_rs/") || internalconfig.MatchCodexExtraOriginator(originator, extraUserAgents) {
 			return true
 		}
 	}
@@ -1521,7 +1551,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesStream(c *gin.Context, flush
 	if framer == nil {
 		framer = &responsesSSEFramer{}
 	}
-	if isCodexResponsesClientRequest(c) {
+	if isCodexResponsesClientRequest(c, h.codexExtraUserAgents()...) {
 		framer.failureEvent = "response.failed"
 		framer.isCodexClient = true
 	} else {
@@ -1549,6 +1579,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesStream(c *gin.Context, flush
 		if errMsg.StatusCode > 0 {
 			status = errMsg.StatusCode
 		}
+		status, _ = h.ResolveCooldownStatusCode(status, errMsg.Error)
 		errText := responsesStreamErrorText(errMsg, status)
 		h.logResponsesStreamError(c, framer, errMsg)
 		if framer.terminalEvent != "" {
@@ -1561,7 +1592,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesStream(c *gin.Context, flush
 		if origSeq := ojson.Get(errText, "sequence_number"); origSeq.Exists() {
 			seq = int(origSeq.Int())
 		}
-		if isCodexResponsesClientRequest(c) {
+		if isCodexResponsesClientRequest(c, h.codexExtraUserAgents()...) {
 			chunk := handlers.BuildOpenAIResponsesStreamFailedChunk(status, errText, seq)
 			_, _ = fmt.Fprintf(c.Writer, "\nevent: response.failed\ndata: %s\n\n", string(chunk))
 			return

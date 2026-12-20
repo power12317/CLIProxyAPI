@@ -5,14 +5,16 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"strings"
 
+	"github.com/MoeForge/moego/base64"
+	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexvideo"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
@@ -120,7 +122,7 @@ func (e *CodexRuntimeExecutor) startOperation(ctx context.Context, auth *coreaut
 	session, _ := opts.Metadata[coreexecutor.CanonicalSessionIDMetadataKey].(string)
 	if control != nil {
 		copyControl := *control
-		copyControl.HTTPOnly = !e.cfg.Codex.ForceWebsocket && !coreexecutor.DownstreamWebsocket(ctx)
+		copyControl.HTTPOnly = codexvideo.Active(ctx) || !e.cfg.Codex.ForceWebsocket && !coreexecutor.DownstreamWebsocket(ctx)
 		control = &copyControl
 		session = helps.ExplicitCodexInstructionSession(opts.Headers)
 	}
@@ -148,7 +150,25 @@ func (e *CodexRuntimeExecutor) startOperation(ctx context.Context, auth *coreaut
 		client.Close()
 		return nil, runtimeError(400, "The Codex runtime sender does not support upstream WebSocket requests")
 	}
-	client.OnUpstream = upstreamLog.Record
+	var video *bridge.Video
+	if data := codexvideo.File(ctx); data != nil {
+		id, matched, errVideo := codexvideo.Reference(body)
+		if errVideo != nil || !matched || id != codexvideo.FileID(ctx) || operation != "responses" {
+			client.Close()
+			return nil, codexvideo.ErrUnsupported
+		}
+		if !client.Caps.VideoRead {
+			client.Close()
+			return nil, runtimeError(503, "Codex runtime requires videoRead support")
+		}
+		if !codexvideo.Claim(ctx) {
+			client.Close()
+			return nil, codexvideo.ErrReplay
+		}
+		video = &bridge.Video{FileID: id, DataBase64: base64.StdEncoding.EncodeToString(data)}
+	} else if !codexvideo.Active(ctx) {
+		client.OnUpstream = upstreamLog.Record
+	}
 	upstreamLog.RawBody = true
 	upstreamLog.Bind(client)
 	requestID := logging.GetRequestID(ctx)
@@ -160,7 +180,7 @@ func (e *CodexRuntimeExecutor) startOperation(ctx context.Context, auth *coreaut
 		}
 		requestID = id.String()
 	}
-	err = client.Start(bridge.Request{SessionInstructions: control, RequestID: requestID, CredentialID: auth.ID, Operation: operation, SourceFormat: opts.SourceFormat.String(), SessionID: session, Request: body, ImageAPI: imageAPI})
+	err = client.Start(bridge.Request{Video: video, SessionInstructions: control, RequestID: requestID, CredentialID: auth.ID, Operation: operation, SourceFormat: opts.SourceFormat.String(), SessionID: session, Request: body, ImageAPI: imageAPI})
 	if err != nil {
 		client.Close()
 		return nil, err

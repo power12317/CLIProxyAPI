@@ -232,8 +232,8 @@ func TestRequestCodexToken_PlanTypeSavedToAuthFile(t *testing.T) {
 					break
 				}
 			}
-			if savedFile == "" {
-				t.Fatalf("expected codex auth file in %s, got none", authDir)
+			if filepath.Base(savedFile) != "codex-d25e6e68-oauth-user@example.test.json" {
+				t.Fatalf("unexpected Codex OAuth filename: %q", savedFile)
 			}
 
 			data, errReadFile := os.ReadFile(savedFile)

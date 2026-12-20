@@ -2,6 +2,7 @@ package management
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -54,6 +55,21 @@ func newRuntimeOAuthMock(t *testing.T) *runtimeOAuthMock {
 		}
 		switch method {
 		case "cpa/credential/reload":
+			if loginID, cleanup := params["cleanupLoginId"]; cleanup {
+				path := bridge.CredentialPath(h.codexRuntimeConfig(), mock.credential)
+				placeholder, err := codexshared.Read(path)
+				state, found := codexshared.Get(placeholder)
+				if err != nil || !found || state.Enabled || placeholder["disabled"] != true ||
+					params["credentialId"] != mock.credential || loginID != mock.loginID ||
+					placeholder["cpa_oauth_cleanup_login_id"] != loginID ||
+					placeholder["access_token"] != nil || placeholder["refresh_token"] != nil || placeholder["id_token"] != nil {
+					t.Error("cleanup must only target the disabled, token-free placeholder of this login")
+				}
+				if _, err := os.Stat(path + ".lock"); err != nil {
+					t.Error("placeholder lock missing before master acknowledgement", err)
+				}
+				return map[string]any{"oauthHomeCleaned": true}
+			}
 			return map[string]any{}
 		case "cpa/auth/login/start":
 			mock.credential, _ = params["credentialId"].(string)
@@ -232,6 +248,91 @@ func TestCodexRuntimeStandardOAuthCreatesNewFileOnlyAtStart(t *testing.T) {
 	files, err = bridge.ListCredentials(mock.h.cfg)
 	if err != nil || len(files) != 1 || files[0].ID != credentialID {
 		t.Fatal("new login did not create exactly one credential", files, err)
+	}
+}
+
+func TestCodexRuntimeOAuthCompletesAndCleansOnlyItsPlaceholder(t *testing.T) {
+	const base = "codex-a08a18f7-runtime@example.com"
+	for _, tt := range []struct{ system, legacy, want string }{
+		{"mac", "", base + ".json"},
+		{"windows", "", base + "-windows.json"},
+		{"mac", base + "-pro.json", base + "-pro.json"},
+		{"windows", base + "-free-windows.json", base + "-free-windows.json"},
+	} {
+		t.Run(tt.want, func(t *testing.T) {
+			mock := newRuntimeOAuthMock(t)
+			dir := mock.h.cfg.AuthDir
+			if tt.legacy != "" {
+				writeRuntimeCredential(t, filepath.Join(dir, tt.legacy), true, map[string]any{
+					"account_id": "runtime-account", "email": "runtime@example.com", "codex_client_system": tt.system,
+					"label": "keep", "plan_type": "pro",
+				})
+			}
+			mock.start(t, "?client_system="+tt.system)
+			temp := mock.startedCredential()
+			rec := runtimeCall(t, mock.h.GetOAuthCallback, http.MethodGet, "/oauth-callback?state="+mock.state+"&code=test", "")
+			if rec.Code != 200 || ojson.Get(rec.Body.String(), "status").String() != "ok" {
+				t.Fatal(rec.Code, rec.Body.String())
+			}
+			for _, suffix := range []string{"", ".lock"} {
+				if _, err := os.Lstat(filepath.Join(dir, temp) + suffix); !os.IsNotExist(err) {
+					t.Fatalf("temporary file %s remains: %v", temp+suffix, err)
+				}
+				if _, err := os.Stat(filepath.Join(dir, tt.want) + suffix); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got := assertRuntimeEnabled(t, filepath.Join(dir, tt.want), true)
+			if got["plan_type"] != "plus" || got["access_token"] != "runtime-access" || got["cpa_oauth_cleanup_login_id"] != nil || (tt.legacy != "" && got["label"] != "keep") {
+				t.Fatal("wrong credential metadata after completion")
+			}
+			if _, ok := mock.h.cfg.Codex.Runtime.CredentialModes[temp]; ok || !mock.h.cfg.Codex.Runtime.CredentialModes[tt.want] {
+				t.Fatal("runtime preference was not transferred to the saved file")
+			}
+			prior := mock.connections.Load()
+			rec = runtimeCall(t, mock.h.GetAuthStatus, http.MethodGet, "/get-auth-status?state="+mock.state, "")
+			if rec.Code != 200 || prior != mock.connections.Load() {
+				t.Fatal("completed login was processed twice")
+			}
+		})
+	}
+}
+
+func TestCodexRuntimeOAuthFailedSaveDoesNotCleanPlaceholder(t *testing.T) {
+	mock := newRuntimeOAuthMock(t)
+	mock.start(t, "")
+	mock.h.SetPostAuthHook(func(context.Context, *coreauth.Auth) error { return errors.New("save rejected") })
+	rec := runtimeCall(t, mock.h.GetOAuthCallback, http.MethodGet, "/oauth-callback?state="+mock.state+"&code=test", "")
+	if rec.Code == 200 {
+		t.Fatal("save failure was ignored")
+	}
+	path := bridge.CredentialPath(mock.h.cfg, mock.startedCredential())
+	got := assertRuntimeEnabled(t, path, true)
+	if got["access_token"] != "runtime-access" || got["cpa_oauth_cleanup_login_id"] != nil {
+		t.Fatal("credential destroyed before successful save")
+	}
+}
+
+func TestCodexRuntimeOAuthCleanupFailureKeepsDisabledMarker(t *testing.T) {
+	mock := newRuntimeOAuthMock(t)
+	mock.start(t, "")
+	mock.fail("cpa/credential/reload")
+	rec := runtimeCall(t, mock.h.GetOAuthCallback, http.MethodGet, "/oauth-callback?state="+mock.state+"&code=test", "")
+	if rec.Code != http.StatusBadGateway {
+		t.Fatal("cleanup failure not reported", rec.Code)
+	}
+	path := bridge.CredentialPath(mock.h.cfg, mock.startedCredential())
+	marker, err := codexshared.Read(path)
+	if err != nil || marker["disabled"] != true || marker["cpa_oauth_cleanup_login_id"] != mock.loginID ||
+		marker["access_token"] != nil || marker["refresh_token"] != nil || marker["id_token"] != nil {
+		t.Fatal("failed cleanup must retain only the disabled marker")
+	}
+	if _, err := os.Stat(path + ".lock"); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := codexshared.Read(filepath.Join(mock.h.cfg.AuthDir, "codex-a08a18f7-runtime@example.com.json"))
+	if err != nil || saved["access_token"] != "runtime-access" {
+		t.Fatal("lost saved credential", err)
 	}
 }
 

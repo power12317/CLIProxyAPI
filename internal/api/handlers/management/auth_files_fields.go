@@ -449,6 +449,9 @@ func applyAuthFileFieldsPatch(targetAuth *coreauth.Auth, req map[string]json.Raw
 				return &authFileFieldPatchError{message: "model_aliases does not support nested fields"}
 			}
 			if value != nil {
+				if _, errAlias := sdkAuth.DecodeOAuthModelAliases(value); errAlias != nil {
+					return &authFileFieldPatchError{message: errAlias.Error()}
+				}
 				items, okItems := value.([]any)
 				validItems := okItems
 				for _, item := range items {
@@ -758,7 +761,7 @@ func syncAuthFileModelAliasesAttribute(auth *coreauth.Auth) {
 	if auth == nil {
 		return
 	}
-	aliases := synthesizer.ExtractOAuthModelAliasesFromMetadata(auth.Metadata)
+	aliases := sdkAuth.ExtractOAuthModelAliasesFromMetadata(auth.Metadata)
 	if len(aliases) == 0 {
 		aliases = coreauth.PluginOAuthModelAliasesFromAttributes(auth.Attributes)
 	}

@@ -185,8 +185,10 @@ type Config struct {
 	// Codex configures provider-wide Codex request behavior.
 	Codex CodexConfig `yaml:"codex" json:"codex"`
 
-	// CodexHeaderDefaults configures Codex OAuth header fallbacks and a request speed override.
-	// Only header fallbacks are conditional on the client omitting its own headers.
+	// CodexHeaderDefaults configures header values for Codex OAuth model requests.
+	// UserAgent overrides the built-in cloaking User-Agent while cloaking is enabled and takes
+	// precedence over client headers when disabled; BetaFeatures is a websocket fallback.
+	// FastMode controls the request speed independently of the headers.
 	CodexHeaderDefaults CodexHeaderDefaults `yaml:"codex-header-defaults" json:"codex-header-defaults"`
 
 	// Claude configures provider-wide Claude request behavior.

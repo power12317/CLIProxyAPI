@@ -1,88 +1,59 @@
 package codex
 
-import "testing"
+import (
+	"path/filepath"
+	"testing"
+)
 
 func TestCredentialFileName(t *testing.T) {
-	tests := []struct {
-		name                  string
-		email                 string
-		planType              string
-		hashAccountID         string
-		includeProviderPrefix bool
-		want                  string
-	}{
-		{
-			name:                  "team includes account hash",
-			email:                 "user@example.com",
-			planType:              "team",
-			hashAccountID:         "abc12345",
-			includeProviderPrefix: true,
-			want:                  "codex-abc12345-user@example.com-team.json",
-		},
-		{
-			name:                  "k12 includes account hash",
-			email:                 "user@example.com",
-			planType:              "k12",
-			hashAccountID:         "def67890",
-			includeProviderPrefix: true,
-			want:                  "codex-def67890-user@example.com-k12.json",
-		},
-		{
-			name:                  "k12 without account hash falls back to email and plan",
-			email:                 "user@example.com",
-			planType:              "k12",
-			hashAccountID:         "",
-			includeProviderPrefix: true,
-			want:                  "codex-user@example.com-k12.json",
-		},
-		{
-			name:                  "plus includes account hash",
-			email:                 " user@example.com ",
-			planType:              "Plus",
-			hashAccountID:         " abc12345 ",
-			includeProviderPrefix: true,
-			want:                  "codex-abc12345-user@example.com-plus.json",
-		},
-		{
-			name:                  "plus without account hash falls back to email and plan",
-			email:                 "user@example.com",
-			planType:              "plus",
-			hashAccountID:         "",
-			includeProviderPrefix: true,
-			want:                  "codex-user@example.com-plus.json",
-		},
-		{
-			name:                  "plan is normalized",
-			email:                 "user@example.com",
-			planType:              " Team Plan ",
-			hashAccountID:         "abc12345",
-			includeProviderPrefix: true,
-			want:                  "codex-abc12345-user@example.com-team-plan.json",
-		},
-		{
-			name:                  "account hash is used without plan",
-			email:                 "user@example.com",
-			planType:              "",
-			hashAccountID:         "abc12345",
-			includeProviderPrefix: true,
-			want:                  "codex-abc12345-user@example.com.json",
-		},
-		{
-			name:                  "missing plan and account hash falls back to email",
-			email:                 "user@example.com",
-			planType:              "",
-			hashAccountID:         "",
-			includeProviderPrefix: true,
-			want:                  "codex-user@example.com.json",
-		},
+	for _, tt := range []struct{ hash, want string }{
+		{" abc12345 ", "codex-abc12345-user@example.com.json"},
+		{"", "codex-user@example.com.json"},
+	} {
+		if got := CredentialFileName(" user@example.com ", tt.hash, true); got != tt.want {
+			t.Fatalf("got %q, want %q", got, tt.want)
+		}
 	}
+}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := CredentialFileName(tt.email, tt.planType, tt.hashAccountID, tt.includeProviderPrefix)
-			if got != tt.want {
-				t.Fatalf("CredentialFileName() = %q, want %q", got, tt.want)
-			}
-		})
+func TestLoginFileNamePlanChange(t *testing.T) {
+	dir := t.TempDir()
+	ts := CodexTokenStorage{AccountID: "account", Email: "user@example.com", PlanType: "pro"}
+	mac, err := ts.LoginFileName(dir, "mac")
+	if err != nil || mac != "codex-9af21132-user@example.com.json" {
+		t.Fatal(mac, err)
+	}
+	ts.PlanType = "plus"
+	windows, err := ts.LoginFileName(dir, "windows")
+	if err != nil || windows != "codex-9af21132-user@example.com-windows.json" {
+		t.Fatal(windows, err)
+	}
+	old := "codex-9af21132-user@example.com-pro.json"
+	save := func(name, account string) {
+		t.Helper()
+		if err := WriteJSONFileAtomic(filepath.Join(dir, name), map[string]any{
+			"type": "codex", "email": ts.Email, "account_id": account, "plan_type": "pro",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save("codex-9af21132-user@example.com-backup.json", ts.AccountID)
+	if got, err := ts.LoginFileName(dir, "mac"); err != nil || got != mac {
+		t.Fatal("custom backup file treated as a legacy credential", got, err)
+	}
+	save(old, ts.AccountID)
+	if got, err := ts.LoginFileName(dir, "mac"); err != nil || got != old {
+		t.Fatal("legacy credential not reused", got, err)
+	}
+	if got, err := ts.LoginFileName(dir, "windows"); err != nil || got != windows {
+		t.Fatal("windows matched mac credential", got, err)
+	}
+	save("codex-9af21132-user@example.com-plus.json", ts.AccountID)
+	if _, err := ts.LoginFileName(dir, "mac"); err == nil {
+		t.Fatal("ambiguous legacy credentials should require explicit reauthorization")
+	}
+	save(mac, "other")
+	if _, err := ts.LoginFileName(dir, "mac"); err == nil {
+		t.Fatal("would overwrite another account")
 	}
 }

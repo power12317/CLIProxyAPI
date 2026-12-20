@@ -56,6 +56,7 @@ type codexWebsocketSession struct {
 	sessionInstructions helps.CodexInstructionChain
 	sessionID           string
 	logSessionID        string
+	ephemeral           bool
 
 	reqMu         sync.Mutex
 	dialMu        sync.Mutex
@@ -491,7 +492,10 @@ func (s *codexWebsocketSession) bindExecutionLifecycle(opts cliproxyexecutor.Opt
 	if closer == nil {
 		return fmt.Errorf("codex websockets executor: websocket connection closer is nil")
 	}
-	if s == nil {
+	// Ephemeral sessions are closed before Execute/ExecuteStream hands control back
+	// to the conductor, so bind only the physical connection closer and let the
+	// conductor retain ownership of opts.ExecutionLifecycle.
+	if s == nil || s.ephemeral {
 		return cliproxyexecutor.BindExecutionResource(opts, closer)
 	}
 	lifecycle := opts.ExecutionLifecycle
@@ -753,6 +757,7 @@ func (s *codexWebsocketSession) getLastEventType(conn *websocket.Conn) string {
 func newEphemeralCodexWebsocketSession() *codexWebsocketSession {
 	return &codexWebsocketSession{
 		sessionID:            "",
+		ephemeral:            true,
 		upstreamDisconnectCh: make(chan error, 1),
 	}
 }

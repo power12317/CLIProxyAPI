@@ -121,8 +121,13 @@ func managedClientTestServer(t *testing.T, cfg *config.Config, auth *coreauth.Au
 	if _, err := manager.Register(t.Context(), auth); err != nil {
 		t.Fatal(err)
 	}
-	registry.GetGlobalRegistry().RegisterClient(auth.ID, "codex", []*registry.ModelInfo{{ID: model}})
-	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+	// The enclosing real-worker fixture can own the same credential and
+	// additional models. Only unregister credentials created by this helper.
+	reg := registry.GetGlobalRegistry()
+	if len(reg.GetModelsForClient(auth.ID)) == 0 {
+		reg.RegisterClient(auth.ID, "codex", []*registry.ModelInfo{{ID: model}})
+		t.Cleanup(func() { reg.UnregisterClient(auth.ID) })
+	}
 	h := openai.NewOpenAIResponsesAPIHandler(handlers.NewBaseAPIHandlers(&cfg.SDKConfig, manager))
 	router := gin.New()
 	router.Use(func(c *gin.Context) { c.Set("userApiKey", "managed-session-test-caller"); c.Next() })
