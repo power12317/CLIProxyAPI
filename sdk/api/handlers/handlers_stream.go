@@ -8,9 +8,11 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexvideo"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -95,6 +97,7 @@ func (h *BaseAPIHandler) ResolveExecutionPoolTarget(ctx context.Context, handler
 	if h == nil || h.AuthManager == nil {
 		return ExecutionPoolTarget{}, false
 	}
+
 	originalRequestedModel := modelName
 	execOptions := modelExecutionOptions{
 		AllowSpeechModel: isModelExecutionSpeechProtocol(handlerType),
@@ -503,6 +506,9 @@ func (h *BaseAPIHandler) executeStreamWithAuthManager(ctx context.Context, handl
 }
 
 func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context, entryProtocol, exitProtocol, modelName string, rawJSON []byte, alt string, allowImageModel bool, execOptions modelExecutionOptions) (<-chan []byte, http.Header, <-chan *interfaces.ErrorMessage) {
+	if codexvideo.Active(ctx) {
+		execOptions.ForcedProvider = "codex"
+	}
 	originalRequestedModel := modelName
 	// Speech-only models are reachable solely through the speech entry protocol.
 	execOptions.AllowSpeechModel = isModelExecutionSpeechProtocol(entryProtocol)
@@ -515,7 +521,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		}
 	}
 	responseProtocol := modelExecutionResponseProtocol(entryProtocol, exitProtocol)
-	if errMsg := validateNativeInteractionsExecution(entryProtocol, execOptions, routeDecision); errMsg != nil {
+	if errMsg := validateForcedProviderRoute(entryProtocol, execOptions, routeDecision); errMsg != nil {
 		errChan := make(chan *interfaces.ErrorMessage, 1)
 		errChan <- errMsg
 		close(errChan)
@@ -532,6 +538,14 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		return nil, nil, errChan
 	}
 	providers = adjustExecutionProvidersForEntryProtocol(entryProtocol, providers)
+	explicitProvider := strings.TrimSpace(execOptions.ForcedProvider) != "" || strings.TrimSpace(routeDecision.Provider) != ""
+	providers, errMsg = filterExecutionProvidersForOpenAIImage(entryProtocol, normalizedModel, originalRequestedModel, providers, explicitProvider)
+	if errMsg != nil {
+		errChan := make(chan *interfaces.ErrorMessage, 1)
+		errChan <- errMsg
+		close(errChan)
+		return nil, nil, errChan
+	}
 	reqMeta := requestExecutionMetadata(ctx)
 	if execOptions.Path != "" {
 		reqMeta[coreexecutor.RequestPathMetadataKey] = execOptions.Path
@@ -592,7 +606,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 	}
 	grant, errGrant := h.authorizeHomeLocalExecution(ctx, modelName, opts, execOptions.SkipRouterPluginID)
 	if errGrant == nil && grant != nil {
-		errGrant = validateNativeInteractionsExecution(entryProtocol, execOptions, modelRouteDecision{ExecutorPluginID: grant.Plugin})
+		errGrant = validateForcedProviderRoute(entryProtocol, execOptions, modelRouteDecision{ExecutorPluginID: grant.Plugin})
 	}
 	if errGrant != nil {
 		lifecycle.completeError(ctx, errGrant)
@@ -853,7 +867,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 	}
 
 	maxBootstrapRetries := StreamingBootstrapRetries(h.CurrentConfig())
-	if h.AuthManager.HomeEnabled() {
+	if codexvideo.Active(ctx) || h.AuthManager.HomeEnabled() {
 		maxBootstrapRetries = 0
 	}
 	for bootstrapRetries := 0; !streamCanceledBeforeRead; {

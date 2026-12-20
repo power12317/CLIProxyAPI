@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -20,7 +21,6 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/base64"
-
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codexshared"
@@ -245,25 +245,54 @@ stream_max_retries = 0
 			t.Error("access token leaked into request logs")
 		}
 	}
+	// A managed inference is never replayed on a 401. Refresh belongs to
+	// credential acquisition for a separate, explicitly requested inference.
 	loggedCtx, ginCtx := newLogContext()
-	if _, err := auto.Execute(loggedCtx, auth, req, opts); err != nil {
-		logged, _ := ginCtx.Get("API_RESPONSE")
-		t.Fatalf("%v; upstream log: %s", err, logged)
+	_, err = auto.Execute(loggedCtx, auth, req, opts)
+	var statusErr interface{ StatusCode() int }
+	if !errors.As(err, &statusErr) || statusErr.StatusCode() != http.StatusUnauthorized || !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("expected the original 401, got %v", err)
 	}
-	assertLogs(ginCtx, int(posts.Load()))
+	firstRequests, _ := ginCtx.Get("API_REQUEST")
+	firstRequestLog, _ := firstRequests.([]byte)
+	if strings.Count(string(firstRequestLog), "=== API REQUEST ") != 1 || strings.Contains(string(firstRequestLog), "login-access") {
+		t.Fatal("first upstream request log missing, duplicated or not redacted")
+	}
 	firstResponses, _ := ginCtx.Get("API_RESPONSE")
-	if !strings.Contains(string(firstResponses.([]byte)), "Status: 401") {
-		t.Fatal("upstream authentication recovery missing from logs")
+	firstLog, _ := firstResponses.([]byte)
+	if !strings.Contains(string(firstLog), "Status: 401") || posts.Load() != 1 || refreshes.Load() != 0 {
+		t.Fatalf("expected one logged 401 without refresh or replay, posts=%d refreshes=%d", posts.Load(), refreshes.Load())
 	}
 	meta, err := codexshared.Read(sharedFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta["refresh_token"] != "login-refresh" || meta["access_token"] != "login-access" {
+		t.Fatal("401 changed the shared credential")
+	}
+	meta["last_refresh"] = "2000-01-01T00:00:00Z"
+	if err := codexshared.Write(sharedFile, meta); err != nil {
+		t.Fatal(err)
+	}
+	loggedCtx, ginCtx = newLogContext()
+	if _, err := auto.Execute(loggedCtx, auth, req, opts); err != nil {
+		t.Fatalf("new request after scheduled refresh: %v", err)
+	}
+	assertLogs(ginCtx, 1)
+	if posts.Load() != 2 {
+		t.Fatalf("expected one upstream send per request, got %d", posts.Load())
+	}
+	meta, err = codexshared.Read(sharedFile)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if refreshes.Load() != 1 || meta["refresh_token"] != "refreshed-refresh" || meta["codex_client_system"] != "windows" || meta["extension"] != "preserved" {
 		t.Fatal("Codex did not refresh common file")
 	}
-	if _, err := os.Stat(filepath.Join(accountHome, "auth.json")); !os.IsNotExist(err) {
-		t.Fatal("unexpected independent auth.json")
+	for _, dir := range []string{accountHome, filepath.Join(stateRoot, filepath.Base(sharedFile))} {
+		if _, err := os.Stat(filepath.Join(dir, "auth.json")); !os.IsNotExist(err) {
+			t.Fatal("unexpected independent auth.json")
+		}
 	}
 	if rec := runtimeCall(t, h.PutCodexRuntime, "PATCH", "/", `{"enabled":false}`); rec.Code != 200 {
 		t.Fatal(rec.Body.String())

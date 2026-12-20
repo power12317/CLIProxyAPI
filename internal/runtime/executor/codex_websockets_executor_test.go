@@ -1173,9 +1173,10 @@ func TestApplyCodexWebsocketHeadersDefaultsToCurrentResponsesBeta(t *testing.T) 
 
 func TestApplyCodexWebsocketConfiguredHeadersOverrideCloaking(t *testing.T) {
 	tests := []struct {
-		name  string
-		auth  *cliproxyauth.Auth
-		token string
+		name   string
+		auth   *cliproxyauth.Auth
+		token  string
+		wantUA string
 	}{
 		{
 			name: "OAuth",
@@ -1186,6 +1187,7 @@ func TestApplyCodexWebsocketConfiguredHeadersOverrideCloaking(t *testing.T) {
 					"header:Originator": "custom-origin",
 				},
 			},
+			wantUA: "config-ua",
 		},
 		{
 			name: "API key",
@@ -1197,7 +1199,8 @@ func TestApplyCodexWebsocketConfiguredHeadersOverrideCloaking(t *testing.T) {
 					"header:Originator": "custom-origin",
 				},
 			},
-			token: "sk-test",
+			token:  "sk-test",
+			wantUA: codexUserAgent,
 		},
 	}
 
@@ -1214,10 +1217,17 @@ func TestApplyCodexWebsocketConfiguredHeadersOverrideCloaking(t *testing.T) {
 			headers.Set("User-Agent", "existing-ua")
 			headers.Set("Originator", "existing-origin")
 
-			headers = applyCodexWebsocketHeaders(ctx, headers, tt.auth, tt.token, cfg, false)
+			defaults := tt.auth.Clone()
+			delete(defaults.Attributes, "header:User-Agent")
+			delete(defaults.Attributes, "header:Originator")
+			headers = applyCodexWebsocketHeaders(ctx, headers, defaults, tt.token, cfg, false)
 
+			if got := headers.Get("User-Agent"); got != tt.wantUA {
+				t.Fatalf("User-Agent = %q, want %q", got, tt.wantUA)
+			}
+			headers = applyCodexWebsocketHeaders(ctx, http.Header{}, tt.auth, tt.token, cfg, false)
 			if got := headers.Get("User-Agent"); got != "custom-ua" {
-				t.Fatalf("User-Agent = %q, want %q", got, "custom-ua")
+				t.Fatalf("credential User-Agent = %q, want custom-ua", got)
 			}
 			if got := headers.Get("Originator"); got != "custom-origin" {
 				t.Fatalf("Originator = %q, want %q", got, "custom-origin")

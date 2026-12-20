@@ -9,11 +9,91 @@ import (
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"slices"
+	"strconv"
 	"testing"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 )
+
+func TestCodexEffortUpdatesFollowClientCatalog(t *testing.T) {
+	const id = "test-effort"
+	original := GetCodexClientModelsJSON()
+	t.Cleanup(func() {
+		if _, err := codexCatalogUpdater.publish(original); err != nil {
+			t.Error(err)
+		}
+		if _, err := publishCatalogBytes(embeddedModelsJSON); err != nil {
+			t.Error(err)
+		}
+	})
+
+	// Legacy plan flags must not override the client template in either direction.
+	general := ojson.NewDoc(slices.Clone(embeddedModelsJSON))
+	for plan, models := range map[string]string{
+		"codex-free": `[{"id":"test-effort","support_configuration_update":true}]`,
+		"codex-team": `[{"id":"test-effort","support_configuration_update":false}]`,
+		"codex-plus": `[{"id":"test-effort"}]`,
+		"codex-pro":  `[{"id":"test-effort"}]`,
+	} {
+		if err := general.SetRaw(plan, models); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw := general.Bytes()
+	if _, err := publishCatalogBytes(raw); err != nil {
+		t.Fatal(err)
+	}
+
+	for i, tc := range []struct {
+		name, slug string
+		flag       *bool
+		want       bool
+	}{
+		{"enabled", id, new(true), true},
+		{"metadata only", id, new(true), true},
+		{"disabled", id, new(false), false},
+		{"reenabled", id, new(true), true},
+		{"missing flag", id, nil, false},
+		{"different slug", id + "-other", new(true), false},
+		{"different case", "TEST-EFFORT", new(true), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := getModels()
+			previous := before.CodexPro[0].SupportConfigurationUpdate
+			// Vary priority to advance the template revision even when support is unchanged.
+			client := ojson.NewDoc(testCodexClientCatalog(t, testCodexClientModel(tc.slug, i)))
+			if tc.flag != nil {
+				if err := client.Set("models.0.supports_reasoning_effort_updates", *tc.flag); err != nil {
+					t.Fatal(err)
+				}
+			}
+			revision := GetCodexClientModelsRevision()
+			providers, err := codexCatalogUpdater.publish(client.Bytes())
+			if err != nil || slices.Contains(providers, "codex") != (previous != tc.want) {
+				t.Fatalf("client refresh = (%v, %v), want codex change %t", providers, err, previous != tc.want)
+			}
+			if GetCodexClientModelsRevision() != revision+1 || before.CodexPro[0].SupportConfigurationUpdate != previous {
+				t.Fatal("client refresh lost a revision or changed the previous snapshot")
+			}
+			if info := LookupStaticModelInfoByChannel(id, "codex"); info == nil || info.SupportConfigurationUpdate != tc.want {
+				t.Fatalf("static model after refresh = %+v, want support %t", info, tc.want)
+			}
+			if providers, err = publishCatalogBytes(raw); err != nil || slices.Contains(providers, "codex") {
+				t.Fatalf("reloading the same plan definitions changed support: %v, %v", providers, err)
+			}
+			for plan, models := range map[string][]*ModelInfo{
+				"free": GetCodexFreeModels(), "team": GetCodexTeamModels(),
+				"plus": GetCodexPlusModels(), "pro": GetCodexProModels(),
+			} {
+				if info := findStaticModel(models, id); info == nil || info.SupportConfigurationUpdate != tc.want {
+					t.Fatalf("%s model = %+v, want support %t", plan, info, tc.want)
+				}
+			}
+		})
+	}
+}
 
 func TestEmbeddedCodexClientModelsCatalogIsValid(t *testing.T) {
 	data, revision := GetCodexClientModelsSnapshot()
@@ -36,7 +116,9 @@ func TestEmbeddedCodexClientModelsCatalogIsValid(t *testing.T) {
 
 func TestEmbeddedCodexClientModelsCatalogMatchesOfficialModalities(t *testing.T) {
 	data, _ := GetCodexClientModelsSnapshot()
-	var payload codexClientModelsPayload
+	var payload struct {
+		Models []map[string]any `json:"models"`
+	}
 	if err := json.Unmarshal(data, &payload); err != nil {
 		t.Fatalf("unmarshal embedded catalog: %v", err)
 	}
@@ -49,8 +131,9 @@ func TestEmbeddedCodexClientModelsCatalogMatchesOfficialModalities(t *testing.T)
 	}
 
 	for slug, want := range map[string][]any{
-		"gpt-6.2-sol": {"text", "image"},
-		"gpt-5.5":     {"text", "image", "audio"},
+		"gpt-6.2-sol":   {"text", "image"},
+		"gpt-5.5":       {"text", "image"},
+		"gpt-6.3-astra": {"text", "image", "audio"},
 	} {
 		model, exists := bySlug[slug]
 		if !exists {
@@ -106,7 +189,7 @@ func TestValidateCodexClientModelsJSON(t *testing.T) {
 }
 
 func TestLoadCodexClientModelsRejectsInvalidWithoutReplacing(t *testing.T) {
-	original, _ := GetCodexClientModelsSnapshot()
+	original, initialRevision := GetCodexClientModelsSnapshot()
 	t.Cleanup(func() {
 		if _, err := loadCodexClientModelsFromBytes(original, "test cleanup"); err != nil {
 			t.Fatalf("restore original catalog: %v", err)
@@ -114,14 +197,14 @@ func TestLoadCodexClientModelsRejectsInvalidWithoutReplacing(t *testing.T) {
 	})
 
 	valid := testCodexClientCatalog(t, testCodexClientModel("gpt-5.5", 1))
-	changed, err := loadCodexClientModelsFromBytes(valid, "test")
+	_, err := loadCodexClientModelsFromBytes(valid, "test")
 	if err != nil {
 		t.Fatalf("load valid catalog: %v", err)
 	}
-	if !changed {
-		t.Fatal("load valid catalog changed = false, want true")
-	}
 	beforeInvalid, revision := GetCodexClientModelsSnapshot()
+	if revision != initialRevision+1 || !slices.Equal(beforeInvalid, valid) {
+		t.Fatal("valid client catalog was not published")
+	}
 
 	if _, err = loadCodexClientModelsFromBytes([]byte(`{"models":[]}`), "test invalid"); err == nil {
 		t.Fatal("load invalid catalog error = nil, want error")
@@ -175,9 +258,18 @@ func TestRefreshCodexClientModelsKeepsLastValidSnapshot(t *testing.T) {
 		}
 	})
 
-	lastValid := testCodexClientCatalog(t, testCodexClientModel("gpt-5.5", 1))
-	if _, err := loadCodexClientModelsFromBytes(lastValid, "test last valid"); err != nil {
+	const modelID = "gpt-6.3-astra"
+	const field = "models.0.supports_reasoning_effort_updates"
+	lastValid := ojson.NewDoc(testCodexClientCatalog(t, testCodexClientModel(modelID, 1)))
+	if err := lastValid.Set(field, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadCodexClientModelsFromBytes(lastValid.Bytes(), "test last valid"); err != nil {
 		t.Fatalf("load last valid catalog: %v", err)
+	}
+	invalid := ojson.NewDoc(GetCodexClientModelsJSON())
+	if err := invalid.Set(field, "true"); err != nil {
+		t.Fatal(err)
 	}
 
 	tests := []struct {
@@ -188,6 +280,7 @@ func TestRefreshCodexClientModelsKeepsLastValidSnapshot(t *testing.T) {
 		{name: "remote files missing", statusCode: http.StatusNotFound},
 		{name: "remote JSON malformed", statusCode: http.StatusOK, body: `{"models":`},
 		{name: "remote JSON incomplete", statusCode: http.StatusOK, body: `{"models":[{"slug":"gpt-5.5"}]}`},
+		{name: "invalid effort updates type", statusCode: http.StatusOK, body: invalid.String()},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -216,6 +309,9 @@ func TestRefreshCodexClientModelsKeepsLastValidSnapshot(t *testing.T) {
 			}
 			if afterRevision != revision {
 				t.Fatalf("revision after failed refresh = %d, want %d", afterRevision, revision)
+			}
+			if info := LookupStaticModelInfoByChannel(modelID, "codex"); info == nil || !info.SupportConfigurationUpdate {
+				t.Fatal("failed remote refresh disabled configuration updates")
 			}
 		})
 	}
@@ -246,9 +342,9 @@ func testCodexClientCatalog(t *testing.T, models ...map[string]any) []byte {
 	return data
 }
 
-func TestRefreshOnlyRestoresKnownLegacyGPT55(t *testing.T) {
-	// Fixture: the gpt-5.5 entry at official v8.0.79 (6faa8d20).
-	fixture, err := os.ReadFile("testdata/gpt-5.5-v8.0.79.json.gz")
+func readLegacyCodexFixture(t *testing.T, path string) []byte {
+	t.Helper()
+	fixture, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,6 +359,12 @@ func TestRefreshOnlyRestoresKnownLegacyGPT55(t *testing.T) {
 	if err := reader.Close(); err != nil {
 		t.Fatal(err)
 	}
+	return legacy
+}
+
+func TestRefreshOnlyRestoresKnownLegacyGPT55(t *testing.T) {
+	// Fixture: the gpt-5.5 entry at official v8.0.79 (6faa8d20).
+	legacy := readLegacyCodexFixture(t, "testdata/gpt-5.5-v8.0.79.json.gz")
 	release, err := codexCatalogFiles.ReadFile(releaseCodexCatalogPath)
 	if err != nil {
 		t.Fatal(err)
@@ -308,6 +410,52 @@ func TestRefreshOnlyRestoresKnownLegacyGPT55(t *testing.T) {
 		}
 		if gotWindow := ojson.GetBytesNoCopy(snapshot, "models.0.context_window").Int(); gotWindow != int64(other["context_window"].(int)) {
 			t.Fatalf("unrelated model context_window = %d, want %d", gotWindow, other["context_window"])
+		}
+	}
+}
+
+func TestRefreshRestoresOnlyExactLegacyCodexEntries(t *testing.T) {
+	// The two v8.1.20 entries also appeared in router-for-me/models at b30df53b.
+	old := readLegacyCodexFixture(t, "testdata/gpt-5.6-v8.1.20.json.gz")
+	old55 := readLegacyCodexFixture(t, "testdata/gpt-5.5-v8.0.79.json.gz")
+	release, err := codexCatalogFiles.ReadFile(releaseCodexCatalogPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := GetCodexClientModelsJSON()
+	t.Cleanup(func() {
+		if _, err := loadCodexClientModelsFromBytes(original, "restore"); err != nil {
+			t.Error(err)
+		}
+	})
+	for i, updated := range []string{"gpt-5.6-sol", "gpt-5.6-terra", ""} {
+		doc := ojson.NewDoc(old)
+		if err := doc.SetRawBytes("models.2", old55); err != nil {
+			t.Fatal(err)
+		}
+		if updated != "" {
+			if err := doc.Set("models."+strconv.Itoa(i)+".new_remote_field", true); err != nil {
+				t.Fatal(err)
+			}
+		}
+		raw := doc.Bytes()
+		if _, err := loadCodexClientModelsFromBytes(raw, "remote"); err != nil {
+			t.Fatal(err)
+		}
+		snapshot := GetCodexClientModelsJSON()
+		for _, slug := range []string{"gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.5"} {
+			path := `models.#(slug=="` + slug + `")`
+			want := ojson.GetBytesNoCopy(release, path)
+			if slug == updated {
+				want = ojson.GetBytesNoCopy(raw, path)
+				if !want.Get("new_remote_field").Bool() {
+					t.Fatal("fixture update missing")
+				}
+			}
+			got := ojson.GetBytesNoCopy(snapshot, path)
+			if !got.IsObject() || !reflect.DeepEqual(got.Value(), want.Value()) {
+				t.Fatalf("%s did not match expected full entry (updated %q)", slug, updated)
+			}
 		}
 	}
 }

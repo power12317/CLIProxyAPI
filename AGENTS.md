@@ -41,6 +41,10 @@ go build -o test-output ./cmd/server && rm test-output # Verify compile (REQUIRE
 - `sdk/cliproxy/` — Embeddable SDK entry (service/builder/watchers/pipeline)
 - `test/` — Cross-module integration tests
 
+## Shared Credential Logic
+- Implement shared credential rules once in CLIProxyAPI and expose them through its public SDK. CLIProxyAPIHome must call the SDK directly and keep only project-specific logic, such as persistence and cluster scheduling.
+- Verify that CLIProxyAPIHome inherits compatible rule changes for existing providers by updating only the CLIProxyAPI dependency in `go.mod`.
+
 ## Code Conventions
 - Keep changes small and simple (KISS)
 - Preserve all native Codex executable, product, client, and version identifiers exactly as emitted by the corresponding official release for the same entrypoint and target platform. Do not invent names, version numbers, suffixes, or display overrides.
@@ -65,3 +69,12 @@ go build -o test-output ./cmd/server && rm test-output # Verify compile (REQUIRE
 - Avoid wall-clock `time.Sleep` in TTL, expiration, ordering, or cache-eviction unit tests due to platform timer granularity (e.g. Windows default timer resolution of ~15.6ms) and CI jitter under load; prefer controllable clocks (`nowFunc` / mock clock), explicit timestamp manipulation, or deterministic synchronization primitives.
 - Note: if modifying features that involve CLIProxyAPIHome, check if corresponding updates are needed in the CLIProxyAPIHome repository.
 - Endpoints under the `/v0/management` base URL are deprecated and no longer maintained. For any feature changes, do not modify endpoints under `/v0/management` unless necessary to fix compilation errors.
+
+## Local build and test cleanup
+
+- Before compiling, check free space, active jobs and ownership of old outputs. Remove confirmed, inactive test binaries, intermediate files and job-specific caches from earlier runs. Preserve source, tracked fixtures, user edits, live services and unrelated or unverified data.
+- Use a unique temporary directory for each verification run. Redirect build caches, test binaries, temporary files and generated test assets there. Keep only source and required version-controlled outputs in the checkout. Do not retain test executables or intermediate build products.
+- Budget for peak disk use plus OS headroom. When capacity is tight, serialize projects, branches, architectures and test suites. Build and test one stage, remove its outputs, then check available space before proceeding. Reduce concurrency and disable unnecessary debug or incremental output. Keep all required checks.
+- Prefer the smallest compatible database and image for each check. Reuse compatible local images. Use SQLite in memory when sufficient, and run required real database versions one at a time with minimal fixtures, bounded temporary storage and task-specific resources. Use multi-stage builds and avoid loading test images unless execution requires them.
+- On success, failure or cancellation, stop job-owned processes and remove temporary binaries, caches, generated assets, test databases, containers, volumes, image tags and build layers created for verification. Use exit cleanup and check for leftovers after interruptions. Never prune shared caches, volumes or images indiscriminately.
+- Verify the Git state, disk space and absence of test artifacts before handoff. Keep only concise redacted verification evidence outside the checkout. Report any resource that could not be safely removed.

@@ -1,28 +1,29 @@
 package management
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	codexauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codexshared"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	bridge "github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps/codexruntime"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	log "github.com/sirupsen/logrus"
 )
 
 // Callback completion and status polling may observe the same completed login.
 var runtimeOAuthCompletionMu sync.Mutex
 
-// runtimeOAuthRecord uses the same identity, plan and system naming as native CPA OAuth.
-func runtimeOAuthRecord(metadata map[string]any) (*coreauth.Auth, error) {
+// runtimeOAuthRecord uses the same identity and filename rules as native CPA OAuth.
+func runtimeOAuthRecord(dir string, metadata map[string]any) (*coreauth.Auth, error) {
 	raw, err := json.Marshal(metadata)
 	if err != nil {
 		return nil, fmt.Errorf("encode Codex credential: %w", err)
@@ -31,35 +32,14 @@ func runtimeOAuthRecord(metadata map[string]any) (*coreauth.Auth, error) {
 	if err := json.Unmarshal(raw, storage); err != nil {
 		return nil, fmt.Errorf("read Codex credential tokens: %w", err)
 	}
-	storage.Email = strings.TrimSpace(storage.Email)
-	storage.PlanType = strings.TrimSpace(storage.PlanType)
-	storage.AccountID = strings.TrimSpace(storage.AccountID)
-	if claims, errParse := codexauth.ParseJWTToken(storage.IDToken); errParse == nil && claims != nil {
-		if storage.Email == "" {
-			storage.Email = strings.TrimSpace(claims.GetUserEmail())
-		}
-		if accountID := strings.TrimSpace(claims.GetAccountID()); accountID != "" {
-			storage.AccountID = accountID
-		}
-		if plan := strings.TrimSpace(claims.CodexAuthInfo.ChatgptPlanType); plan != "" {
-			storage.PlanType = plan
-		}
-	}
+	storage.ApplyLoginClaims()
 	if storage.Email == "" || strings.TrimSpace(storage.AccessToken) == "" {
 		return nil, fmt.Errorf("completed Codex OAuth credential is missing email or access token")
 	}
-	if storage.PlanType == "" {
-		storage.PlanType = codexauth.DefaultPlanType
-	}
-	hashAccountID := ""
-	if storage.AccountID != "" {
-		digest := sha256.Sum256([]byte(storage.AccountID))
-		hashAccountID = hex.EncodeToString(digest[:])[:8]
-	}
 	system, _ := metadata["codex_client_system"].(string)
-	name := codexCredentialFileNameForSystem(codexauth.CredentialFileName(storage.Email, storage.PlanType, hashAccountID, true), system)
-	if filepath.Base(name) != name || strings.ContainsAny(name, "/\\") {
-		return nil, fmt.Errorf("Codex OAuth identity cannot be used as a credential filename")
+	name, err := storage.LoginFileName(dir, system)
+	if err != nil {
+		return nil, err
 	}
 	metadata["email"] = storage.Email
 	metadata["account_id"] = storage.AccountID
@@ -87,12 +67,24 @@ func (h *Handler) completeRuntimeOAuth(c *gin.Context, state string, metadata ma
 	cfg := h.codexRuntimeConfig()
 	path := bridge.CredentialPath(cfg, credentialID)
 	if isNew, _ := metadata["new_credential"].(bool); isNew {
+		loginID := runtimeOAuthLoginID(metadata)
+		id, errID := uuid.Parse(strings.TrimSuffix(credentialID, ".json"))
+		if errID != nil || id.Version() != 4 || credentialID != id.String()+".json" || loginID == "" {
+			runtimeHTTPError(c, fmt.Errorf("invalid temporary Codex OAuth credential"))
+			return false
+		}
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			runtimeHTTPError(c, fmt.Errorf("invalid temporary Codex OAuth file"))
+			return false
+		}
 		credential, err := codexshared.Read(path)
 		if err != nil {
 			runtimeHTTPError(c, fmt.Errorf("read completed Codex OAuth credential: %w", err))
 			return false
 		}
-		record, err := runtimeOAuthRecord(credential)
+		token, _ := credential["access_token"].(string)
+		record, err := runtimeOAuthRecord(cfg.AuthDir, credential)
 		if err != nil {
 			runtimeHTTPError(c, err)
 			return false
@@ -103,25 +95,12 @@ func (h *Handler) completeRuntimeOAuth(c *gin.Context, state string, metadata ma
 			runtimeHTTPError(c, fmt.Errorf("save named Codex OAuth credential: %w", err))
 			return false
 		}
-		bridge.CancelCredential(path)
-		// Stop the old worker before removal so a refresh cannot recreate its UUID file.
-		if err := bridge.SetCredentialEnabled(path, false); err != nil {
-			runtimeHTTPError(c, fmt.Errorf("disable Codex OAuth placeholder: %w", err))
+		if savedPath == "" || filepath.Clean(savedPath) == filepath.Clean(path) {
+			runtimeHTTPError(c, fmt.Errorf("no separate saved Codex credential"))
 			return false
 		}
-		client, err := bridge.Dial(ctx, cfg.Codex.Runtime.Endpoint())
-		if err != nil {
+		if err := cleanupRuntimeOAuth(ctx, cfg, credentialID, loginID, token); err != nil {
 			runtimeHTTPError(c, err)
-			return false
-		}
-		err = client.Call("cpa/credential/reload", map[string]any{"credentialId": credentialID}, nil)
-		client.Close()
-		if err != nil {
-			runtimeHTTPError(c, fmt.Errorf("stop Codex OAuth placeholder worker: %w", err))
-			return false
-		}
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-			runtimeHTTPError(c, fmt.Errorf("remove Codex OAuth placeholder: %w", err))
 			return false
 		}
 		h.removeAuthsForPath(ctx, path, credentialID)
@@ -145,4 +124,59 @@ func (h *Handler) completeRuntimeOAuth(c *gin.Context, state string, metadata ma
 	h.syncRuntimeAuth(ctx, path)
 	CompleteOAuthSession(state)
 	return true
+}
+
+func cleanupRuntimeOAuth(ctx context.Context, cfg *config.Config, credentialID, loginID, token string) error {
+	path := bridge.CredentialPath(cfg, credentialID)
+	bridge.CancelCredential(path)
+	// Only the master owns CODEX_HOME. Stop and reap the worker before
+	// removing the shared file or releasing its lock for the last time.
+	err := codexauth.WithFileLock(path, func() error {
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			return fmt.Errorf("invalid Codex OAuth placeholder file")
+		}
+		current, err := codexshared.Read(path)
+		if err != nil || current["type"] != "codex" || current["access_token"] != token {
+			return fmt.Errorf("Codex OAuth placeholder changed during save")
+		}
+		return codexauth.WriteJSONFileAtomic(path, map[string]any{
+			"type": "codex", "auth_kind": coreauth.AuthKindOAuth, "disabled": true,
+			"codex_cli": map[string]any{"enabled": false}, "cpa_oauth_cleanup_login_id": loginID,
+		})
+	})
+	if err != nil {
+		return fmt.Errorf("disable Codex OAuth placeholder: %w", err)
+	}
+	client, err := bridge.Dial(ctx, cfg.Codex.Runtime.Endpoint())
+	if err != nil {
+		return err
+	}
+	var result struct {
+		HomeCleaned bool `json:"oauthHomeCleaned"`
+	}
+	err = client.Call("cpa/credential/reload", map[string]any{
+		"credentialId": credentialID, "cleanupLoginId": loginID,
+	}, &result)
+	client.Close()
+	if err != nil {
+		return fmt.Errorf("stop Codex OAuth placeholder worker: %w", err)
+	}
+	if !result.HomeCleaned {
+		log.Warn("Codex Server did not confirm temporary OAuth directory cleanup, upgrade Codex Server")
+	}
+	if err := codexauth.WithFileLock(path, func() error {
+		current, err := codexshared.Read(path)
+		if err != nil || current["cpa_oauth_cleanup_login_id"] != loginID || current["disabled"] != true ||
+			current["access_token"] != nil || current["refresh_token"] != nil || current["id_token"] != nil {
+			return fmt.Errorf("Codex OAuth placeholder no longer belongs to this login")
+		}
+		return os.Remove(path)
+	}); err != nil {
+		return fmt.Errorf("remove Codex OAuth placeholder: %w", err)
+	}
+	if err := os.Remove(path + ".lock"); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove Codex OAuth placeholder lock: %w", err)
+	}
+	return nil
 }

@@ -5,18 +5,18 @@ import (
 	"crypto/sha256"
 	"embed"
 	"fmt"
-	"math"
 	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog"
 	log "github.com/sirupsen/logrus"
 )
 
 // The optional build snapshot is refreshed by CI. Keep the release catalog
-// separately so a later remote refresh can still recover its approved entry.
+// separately so a later remote refresh can still recover its approved entries.
 //
 //go:embed models/codex_client_models*.json
 var codexCatalogFiles embed.FS
@@ -32,20 +32,6 @@ var embeddedCodexClientModelsJSON = func() []byte {
 	return data
 }()
 
-type codexClientModelsPayload struct {
-	Models []map[string]any `json:"models"`
-}
-
-type codexClientModelsStore struct {
-	mu                sync.RWMutex
-	data              []byte
-	revision          uint64
-	responsesLiteMap  map[string]bool
-	thinkingLevelsMap map[string][]string
-}
-
-var codexClientCatalogStore = &codexClientModelsStore{}
-
 func init() {
 	if _, err := loadCodexClientModelsFromBytes(embeddedCodexClientModelsJSON, "embed"); err != nil {
 		log.Warnf("registry: failed to parse embedded codex_client_models.json (Codex client catalog will remain unavailable until a valid remote refresh): %v", err)
@@ -60,99 +46,104 @@ func GetCodexClientModelsJSON() []byte {
 
 // GetCodexClientModelsRevision returns the current revision of the Codex client model catalog.
 func GetCodexClientModelsRevision() uint64 {
-	codexClientCatalogStore.mu.RLock()
-	defer codexClientCatalogStore.mu.RUnlock()
-	return codexClientCatalogStore.revision
+	modelsCatalogStore.mu.RLock()
+	defer modelsCatalogStore.mu.RUnlock()
+	return modelsCatalogStore.codexRevision
 }
 
 // GetCodexClientModelsSnapshot returns a consistent catalog copy and revision.
 // The revision changes only when validated catalog content changes.
 func GetCodexClientModelsSnapshot() ([]byte, uint64) {
-	codexClientCatalogStore.mu.RLock()
-	defer codexClientCatalogStore.mu.RUnlock()
-	return append([]byte(nil), codexClientCatalogStore.data...), codexClientCatalogStore.revision
+	modelsCatalogStore.mu.RLock()
+	defer modelsCatalogStore.mu.RUnlock()
+	return bytes.Clone(modelsCatalogStore.codexData), modelsCatalogStore.codexRevision
 }
 
-// CodexClientModelUsesResponsesLite reports whether slug is marked
-// use_responses_lite in the active Codex client model catalog.
+// CodexClientModelUsesResponsesLite reports whether the active template requests Responses Lite.
 func CodexClientModelUsesResponsesLite(slug string) bool {
-	slug = strings.ToLower(strings.TrimSpace(slug))
-	if slug == "" {
-		return false
-	}
-	codexClientCatalogStore.mu.RLock()
-	defer codexClientCatalogStore.mu.RUnlock()
-	return codexClientCatalogStore.responsesLiteMap[slug]
+	modelsCatalogStore.mu.RLock()
+	defer modelsCatalogStore.mu.RUnlock()
+	return modelsCatalogStore.codex.UsesResponsesLite(slug)
 }
 
-// CodexClientModelThinkingLevels returns a copy of the supported reasoning
-// levels for slug in the active Codex client model catalog, or nil if absent.
+// CodexClientModelThinkingLevels returns a copy of the template's supported reasoning levels.
 func CodexClientModelThinkingLevels(slug string) []string {
-	slug = strings.ToLower(strings.TrimSpace(slug))
-	if slug == "" {
-		return nil
-	}
-	codexClientCatalogStore.mu.RLock()
-	defer codexClientCatalogStore.mu.RUnlock()
-	levels := codexClientCatalogStore.thinkingLevelsMap[slug]
-	if len(levels) == 0 {
-		return nil
-	}
-	return append([]string(nil), levels...)
+	modelsCatalogStore.mu.RLock()
+	defer modelsCatalogStore.mu.RUnlock()
+	return modelsCatalogStore.codex.ThinkingLevels(slug)
 }
 
+// loadCodexClientModelsFromBytes reports whether registered Codex models need refreshing.
 func loadCodexClientModelsFromBytes(data []byte, source string) (bool, error) {
-	data = restoreReleasedGPT55(data)
-	responsesLiteMap, thinkingLevelsMap, err := parseAndValidateCodexClientModelsJSON(data)
+	data = restoreReleasedCodexModels(data)
+	client, err := modelcatalog.ParseCodexClientModels(data)
 	if err != nil {
 		return false, fmt.Errorf("%s: %w", source, err)
 	}
 
-	cloned := append([]byte(nil), data...)
-	UpdateCodexResponsesLiteCapabilitiesFromCatalog(cloned)
-	codexClientCatalogStore.mu.Lock()
-	defer codexClientCatalogStore.mu.Unlock()
-	if bytes.Equal(codexClientCatalogStore.data, cloned) {
+	store := modelsCatalogStore
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if bytes.Equal(store.codexData, data) {
 		return false, nil
 	}
-	codexClientCatalogStore.data = cloned
-	codexClientCatalogStore.responsesLiteMap = responsesLiteMap
-	codexClientCatalogStore.thinkingLevelsMap = thinkingLevelsMap
-	codexClientCatalogStore.revision++
+	UpdateCodexResponsesLiteCapabilitiesFromCatalog(data)
+	store.codexData = bytes.Clone(data)
+	store.codex = client
+	store.codexRevision++
+	if store.data == nil {
+		return false, nil
+	}
+	next := *store.data
+	if !next.ApplyCodexEffortUpdates(client) {
+		return false, nil
+	}
+	store.data = &next
 	return true, nil
 }
 
-// SHA-256 of the complete v8.0.79 gpt-5.5 object serialized with sorted
-// keys. A changed or additional field identifies a different catalog entry.
-const legacyGPT55Digest = "c2352e085919b9fdd039ceb272f0bbd0463c8537b6a268bb15b14780d7f45249"
+// Match complete, sorted JSON objects only. Any upstream field change wins.
+var legacyCodexDigests = map[string]string{
+	"gpt-5.5":       "c2352e085919b9fdd039ceb272f0bbd0463c8537b6a268bb15b14780d7f45249", // v8.0.79
+	"gpt-5.6-sol":   "6b063290c12cca4d5a5d2bfb0400528074cc5cf7d610b252d010a1fbc8d7c849", // v8.1.20
+	"gpt-5.6-terra": "886b61e5afb8bee7b085774dfe5baa918986255bdafacdc328ed94d40d82dea8", // v8.1.20
+}
 
-func restoreReleasedGPT55(data []byte) []byte {
+func restoreReleasedCodexModels(data []byte) []byte {
+	var release []byte
+	var doc *ojson.Doc
 	for index, model := range ojson.GetBytesNoCopy(data, "models").Array() {
-		if model.Get("slug").String() != "gpt-5.5" || model.Get("display_name").String() != "GPT-6 Chat Thinking" {
+		slug := model.Get("slug").String()
+		digest, ok := legacyCodexDigests[slug]
+		if !ok || model.Get("visibility").String() != "list" {
 			continue
 		}
 		decoder := json.NewDecoder(strings.NewReader(model.Raw))
 		decoder.UseNumber()
 		var fields map[string]any
 		if err := decoder.Decode(&fields); err != nil {
-			return data
+			continue
 		}
 		canonical, err := json.Marshal(fields)
-		if err != nil || fmt.Sprintf("%x", sha256.Sum256(canonical)) != legacyGPT55Digest {
-			return data
+		if err != nil || fmt.Sprintf("%x", sha256.Sum256(canonical)) != digest {
+			continue
 		}
-		release, err := codexCatalogFiles.ReadFile(releaseCodexCatalogPath)
-		if err != nil {
-			return data
+		if doc == nil {
+			release, err = codexCatalogFiles.ReadFile(releaseCodexCatalogPath)
+			if err != nil {
+				return data
+			}
+			doc = ojson.NewDoc(data)
 		}
-		replacement := ojson.GetBytesNoCopy(release, `models.#(slug=="gpt-5.5")`)
+		replacement := ojson.GetBytesNoCopy(release, `models.#(slug=="`+slug+`")`)
 		if !replacement.IsObject() {
-			return data
+			continue
 		}
-		doc := ojson.NewDoc(data)
 		if err := doc.SetRaw("models."+strconv.Itoa(index), replacement.Raw); err != nil {
 			return data
 		}
+	}
+	if doc != nil {
 		return doc.Bytes()
 	}
 	return data
@@ -160,131 +151,8 @@ func restoreReleasedGPT55(data []byte) []byte {
 
 // ValidateCodexClientModelsJSON validates the fields required to serve a
 // complete Codex client model catalog.
+// ValidateCodexClientModelsJSON checks a candidate before the fetcher selects its source.
 func ValidateCodexClientModelsJSON(data []byte) error {
-	_, _, err := parseAndValidateCodexClientModelsJSON(data)
+	_, err := modelcatalog.ParseCodexClientModels(data)
 	return err
-}
-
-func parseAndValidateCodexClientModelsJSON(data []byte) (map[string]bool, map[string][]string, error) {
-	var payload codexClientModelsPayload
-	if err := json.Unmarshal(data, &payload); err != nil {
-		return nil, nil, fmt.Errorf("decode Codex client model catalog: %w", err)
-	}
-	if len(payload.Models) == 0 {
-		return nil, nil, fmt.Errorf("Codex client model catalog has no models")
-	}
-
-	seen := make(map[string]struct{}, len(payload.Models))
-	responsesLiteMap := make(map[string]bool, len(payload.Models))
-	thinkingLevelsMap := make(map[string][]string, len(payload.Models))
-	for i, model := range payload.Models {
-		slug, err := requiredCodexClientModelString(model, "slug")
-		if err != nil {
-			return nil, nil, fmt.Errorf("Codex client model catalog models[%d]: %w", i, err)
-		}
-		if _, exists := seen[slug]; exists {
-			return nil, nil, fmt.Errorf("Codex client model catalog contains duplicate slug %q", slug)
-		}
-		seen[slug] = struct{}{}
-
-		if err = validateCodexClientModel(model); err != nil {
-			return nil, nil, fmt.Errorf("Codex client model catalog model %q: %w", slug, err)
-		}
-		lowerSlug := strings.ToLower(slug)
-		if lite, ok := model["use_responses_lite"].(bool); ok && lite {
-			responsesLiteMap[lowerSlug] = true
-		}
-		if rawLevels, ok := model["supported_reasoning_levels"].([]any); ok {
-			levels := make([]string, 0, len(rawLevels))
-			for _, rawLevel := range rawLevels {
-				if entry, okMap := rawLevel.(map[string]any); okMap {
-					if effort, okEffort := entry["effort"].(string); okEffort && strings.TrimSpace(effort) != "" {
-						levels = append(levels, strings.TrimSpace(effort))
-					}
-				}
-			}
-			if len(levels) > 0 {
-				thinkingLevelsMap[lowerSlug] = levels
-			}
-		}
-	}
-	return responsesLiteMap, thinkingLevelsMap, nil
-}
-
-func validateCodexClientModel(model map[string]any) error {
-	for _, field := range []string{
-		"display_name",
-		"description",
-		"base_instructions",
-		"minimal_client_version",
-		"visibility",
-		"default_reasoning_level",
-	} {
-		if _, err := requiredCodexClientModelString(model, field); err != nil {
-			return err
-		}
-	}
-
-	contextWindow, err := requiredCodexClientModelInteger(model, "context_window", true)
-	if err != nil {
-		return err
-	}
-	maxContextWindow, err := requiredCodexClientModelInteger(model, "max_context_window", true)
-	if err != nil {
-		return err
-	}
-	if contextWindow > maxContextWindow {
-		return fmt.Errorf("context_window %d exceeds max_context_window %d", contextWindow, maxContextWindow)
-	}
-	if _, err = requiredCodexClientModelInteger(model, "priority", false); err != nil {
-		return err
-	}
-
-	levels, ok := model["supported_reasoning_levels"].([]any)
-	if !ok || len(levels) == 0 {
-		return fmt.Errorf("field %q must be a non-empty array", "supported_reasoning_levels")
-	}
-	seenLevels := make(map[string]struct{}, len(levels))
-	for i, rawLevel := range levels {
-		level, ok := rawLevel.(map[string]any)
-		if !ok {
-			return fmt.Errorf("field %q entry %d must be an object", "supported_reasoning_levels", i)
-		}
-		effort, errEffort := requiredCodexClientModelString(level, "effort")
-		if errEffort != nil {
-			return fmt.Errorf("field %q entry %d: %w", "supported_reasoning_levels", i, errEffort)
-		}
-		if _, exists := seenLevels[effort]; exists {
-			return fmt.Errorf("field %q contains duplicate effort %q", "supported_reasoning_levels", effort)
-		}
-		seenLevels[effort] = struct{}{}
-	}
-	defaultLevel, _ := requiredCodexClientModelString(model, "default_reasoning_level")
-	if _, ok = seenLevels[defaultLevel]; !ok {
-		return fmt.Errorf("default_reasoning_level %q is not listed in supported_reasoning_levels", defaultLevel)
-	}
-	return nil
-}
-
-func requiredCodexClientModelString(model map[string]any, field string) (string, error) {
-	value, ok := model[field].(string)
-	value = strings.TrimSpace(value)
-	if !ok || value == "" {
-		return "", fmt.Errorf("field %q must be a non-empty string", field)
-	}
-	return value, nil
-}
-
-func requiredCodexClientModelInteger(model map[string]any, field string, positive bool) (int64, error) {
-	value, ok := model[field].(float64)
-	if !ok || math.IsNaN(value) || math.IsInf(value, 0) || math.Trunc(value) != value || value > math.MaxInt64 {
-		return 0, fmt.Errorf("field %q must be an integer", field)
-	}
-	if positive && value <= 0 {
-		return 0, fmt.Errorf("field %q must be positive", field)
-	}
-	if !positive && value < 0 {
-		return 0, fmt.Errorf("field %q must not be negative", field)
-	}
-	return int64(value), nil
 }

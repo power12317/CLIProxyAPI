@@ -40,6 +40,7 @@ func fail(status int, message string) error { return &Error{Status: status, Mess
 
 // Capabilities describes the master shared by all managed credentials.
 type Capabilities struct {
+	VideoRead            bool   `json:"videoRead"`
 	SessionInstructions  string `json:"sessionInstructions"`
 	BusinessNotification string `json:"businessNotification"`
 	CompletionSemantics  string `json:"completionSemantics"`
@@ -99,7 +100,12 @@ func SessionInstructionsFromContext(ctx context.Context) *SessionInstructions {
 	return control
 }
 
+type Video struct {
+	FileID     string `json:"fileId"`
+	DataBase64 string `json:"dataBase64"`
+}
 type Request struct {
+	Video               *Video               `json:"video,omitempty"`
 	SessionInstructions *SessionInstructions `json:"sessionInstructions,omitempty"`
 	ImageAPI            string               `json:"imageApi,omitempty"`
 	RequestID           string               `json:"requestId"`
@@ -317,6 +323,9 @@ func (c *Client) Start(req Request) error {
 	}
 	if req.RequestID == "" || req.CredentialID == "" || req.SessionID == "" {
 		return fail(400, "Codex runtime request, credential and session identity are required")
+	}
+	if req.Video != nil && (!c.Caps.VideoRead || req.Operation != "responses") {
+		return fail(503, "Codex runtime must support videoRead")
 	}
 	supported := false
 	for _, op := range c.Caps.Operations {

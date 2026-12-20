@@ -3,8 +3,6 @@ package auth
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -122,7 +120,7 @@ func (a *CodexAuthenticator) loginWithDeviceFlow(ctx context.Context, cfg *confi
 		return nil, codex.NewAuthenticationError(codex.ErrCodeExchangeFailed, err)
 	}
 
-	return a.buildAuthRecord(authSvc, authBundle)
+	return a.finishLogin(authSvc, authBundle, cfg.AuthDir)
 }
 
 func requestCodexDeviceUserCode(ctx context.Context, client *http.Client) (*codexDeviceUserCodeResponse, error) {
@@ -251,44 +249,22 @@ func codexDeviceIsSuccessStatus(code int) bool {
 	return code >= 200 && code < 300
 }
 
-func (a *CodexAuthenticator) buildAuthRecord(authSvc *codex.CodexAuth, authBundle *codex.CodexAuthBundle) (*coreauth.Auth, error) {
+func (a *CodexAuthenticator) buildAuthRecord(authSvc *codex.CodexAuth, authBundle *codex.CodexAuthBundle, authDir string) (*coreauth.Auth, error) {
 	tokenStorage := authSvc.CreateTokenStorage(authBundle)
 
 	if tokenStorage == nil || tokenStorage.Email == "" {
 		return nil, fmt.Errorf("codex token storage missing account information")
 	}
 
-	planType := ""
-	if tokenStorage.PlanType != "" {
-		planType = tokenStorage.PlanType
+	tokenStorage.ApplyLoginClaims()
+	planType := tokenStorage.PlanType
+	fileName, err := tokenStorage.LoginFileName(authDir, "mac")
+	if err != nil {
+		return nil, err
 	}
-	hashAccountID := ""
-	if tokenStorage.IDToken != "" {
-		if claims, errParse := codex.ParseJWTToken(tokenStorage.IDToken); errParse == nil && claims != nil {
-			if pt := strings.TrimSpace(claims.CodexAuthInfo.ChatgptPlanType); pt != "" {
-				planType = pt
-			}
-			accountID := strings.TrimSpace(claims.CodexAuthInfo.ChatgptAccountID)
-			if accountID != "" {
-				digest := sha256.Sum256([]byte(accountID))
-				hashAccountID = hex.EncodeToString(digest[:])[:8]
-			}
-		}
-	}
-	if planType == "" {
-		planType = codex.DefaultPlanType
-	}
-	tokenStorage.PlanType = planType
-
-	fileName := codex.CredentialFileName(tokenStorage.Email, planType, hashAccountID, true)
 	metadata := map[string]any{
 		"email":     tokenStorage.Email,
 		"plan_type": planType,
-	}
-
-	fmt.Println("Codex authentication successful")
-	if authBundle.APIKey != "" {
-		fmt.Println("Codex API key obtained and stored")
 	}
 
 	return &coreauth.Auth{
@@ -301,4 +277,17 @@ func (a *CodexAuthenticator) buildAuthRecord(authSvc *codex.CodexAuth, authBundl
 			"plan_type": planType,
 		},
 	}, nil
+}
+
+func (a *CodexAuthenticator) finishLogin(svc *codex.CodexAuth, authBundle *codex.CodexAuthBundle, authDir string) (*coreauth.Auth, error) {
+	record, err := a.buildAuthRecord(svc, authBundle, authDir)
+	if err != nil {
+		return nil, err
+	}
+	fmt.Println("Codex authentication successful")
+	if authBundle.APIKey != "" {
+		fmt.Println("Codex API key obtained and stored")
+	}
+
+	return record, nil
 }

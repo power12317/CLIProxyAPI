@@ -1,7 +1,6 @@
 package auth
 
 import (
-	"strings"
 	"testing"
 
 	"github.com/MoeForge/moego/base64"
@@ -41,7 +40,7 @@ func TestBuildAuthRecord_PlanTypeDefaultsToFreeWhenMissing(t *testing.T) {
 		},
 	}
 
-	auth, errBuild := authenticator.buildAuthRecord(authSvc, bundle)
+	auth, errBuild := authenticator.buildAuthRecord(authSvc, bundle, t.TempDir())
 	if errBuild != nil {
 		t.Fatalf("buildAuthRecord error: %v", errBuild)
 	}
@@ -59,8 +58,8 @@ func TestBuildAuthRecord_PlanTypeDefaultsToFreeWhenMissing(t *testing.T) {
 	if storage.PlanType != "free" {
 		t.Errorf("storage.PlanType = %q, want free", storage.PlanType)
 	}
-	if !strings.HasSuffix(auth.FileName, "-free.json") {
-		t.Errorf("auth.FileName = %q, want suffix -free.json", auth.FileName)
+	if auth.FileName != "codex-ce597538-user@example.com.json" {
+		t.Errorf("auth.FileName = %q, want stable account filename", auth.FileName)
 	}
 }
 
@@ -79,7 +78,7 @@ func TestBuildAuthRecord_PlanTypeExtractedWhenPresent(t *testing.T) {
 		},
 	}
 
-	auth, errBuild := authenticator.buildAuthRecord(authSvc, bundle)
+	auth, errBuild := authenticator.buildAuthRecord(authSvc, bundle, t.TempDir())
 	if errBuild != nil {
 		t.Fatalf("buildAuthRecord error: %v", errBuild)
 	}
@@ -97,7 +96,7 @@ func TestBuildAuthRecord_PlanTypeExtractedWhenPresent(t *testing.T) {
 	if storage.PlanType != "plus" {
 		t.Errorf("storage.PlanType = %q, want plus", storage.PlanType)
 	}
-	if !strings.HasSuffix(auth.FileName, "-plus.json") {
-		t.Errorf("auth.FileName = %q, want suffix -plus.json", auth.FileName)
+	if auth.FileName != "codex-ce597538-user@example.com.json" {
+		t.Errorf("auth.FileName = %q, want stable account filename", auth.FileName)
 	}
 }

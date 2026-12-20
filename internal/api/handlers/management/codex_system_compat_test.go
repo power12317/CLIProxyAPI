@@ -1,27 +1,14 @@
 package management
 
 import (
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
-
-func TestCodexCredentialFileNameForSystemKeepsMacLegacyName(t *testing.T) {
-	base := "codex-abc-user@example.com-pro.json"
-	if got := codexCredentialFileNameForSystem(base, "mac"); got != base {
-		t.Fatalf("mac filename = %q, want %q", got, base)
-	}
-	if got := codexCredentialFileNameForSystem("codex-abc-user@example.com-pro-mac.json", "mac"); got != base {
-		t.Fatalf("legacy mac filename = %q, want %q", got, base)
-	}
-	if got := codexCredentialFileNameForSystem(base, "windows"); got != "codex-abc-user@example.com-pro-windows.json" {
-		t.Fatalf("windows filename = %q", got)
-	}
-}
 
 func TestCodexClientSystemForAuthDefaultsToMac(t *testing.T) {
 	if got := codexClientSystemForAuth(&coreauth.Auth{Provider: "codex"}); got != "mac" {

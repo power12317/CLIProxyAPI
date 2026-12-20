@@ -7,11 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexvideo"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps/basispoints"
@@ -112,6 +112,9 @@ func (e *CodexAutoExecutor) HttpRequest(ctx context.Context, auth *cliproxyauth.
 }
 
 func (e *CodexAutoExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	if codexvideo.Active(ctx) && e != nil && e.basispointsExec.enabledFor(auth) {
+		return cliproxyexecutor.Response{}, codexvideo.ErrUnsupported
+	}
 	if e != nil && e.basispointsExec.enabledFor(auth) && !isCodexOpenAIImageRequest(opts) {
 		cliproxyexecutor.ReportUpstreamWebsocket(ctx, false)
 		if reason := basispoints.NativeToolReason(req.Payload); reason != "" {
@@ -163,6 +166,13 @@ func (e *CodexAutoExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth
 	if e == nil || e.httpExec == nil || e.wsExec == nil {
 		return cliproxyexecutor.Response{}, fmt.Errorf("codex auto executor: executor is nil")
 	}
+	if codexvideo.Active(ctx) {
+		if cliproxyexecutor.RequiredUpstreamWebsocket(ctx) {
+			return cliproxyexecutor.Response{}, cliproxyexecutor.NewUpstreamWebsocketReplayRequiredError()
+		}
+		cliproxyexecutor.ReportUpstreamWebsocket(ctx, false)
+		return e.httpExec.Execute(ctx, auth, req, opts)
+	}
 	if codexWebsocketRequestTooLarge(req.Payload) {
 		helps.LogWithRequestID(ctx).Infof("codex websockets: upstream request is too large for websocket bytes=%d limit=%d; using POST", len(req.Payload), codexWebsocketRequestSizeLimit)
 		cliproxyexecutor.ReportUpstreamWebsocket(ctx, false)
@@ -185,7 +195,7 @@ func (e *CodexAutoExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth
 		cliproxyexecutor.ReportUpstreamWebsocket(ctx, false)
 		return e.httpExec.Execute(ctx, auth, req, opts)
 	}
-	if cliproxyexecutor.DownstreamWebsocket(ctx) && codexWebsocketsEnabled(auth) {
+	if opts.Alt != "responses/compact" && codexShouldUseWebsockets(ctx, auth, opts) {
 		return e.wsExec.Execute(ctx, auth, req, opts)
 	}
 	if cliproxyexecutor.RequiredUpstreamWebsocket(ctx) {
@@ -195,6 +205,9 @@ func (e *CodexAutoExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth
 }
 
 func (e *CodexAutoExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+	if codexvideo.Active(ctx) && e != nil && e.basispointsExec.enabledFor(auth) {
+		return nil, codexvideo.ErrUnsupported
+	}
 	if e != nil && e.basispointsExec.enabledFor(auth) && !isCodexOpenAIImageRequest(opts) {
 		cliproxyexecutor.ReportUpstreamWebsocket(ctx, false)
 		if reason := basispoints.NativeToolReason(req.Payload); reason != "" {
@@ -268,6 +281,13 @@ func (e *CodexAutoExecutor) executeNativeStream(ctx context.Context, auth *clipr
 	if e == nil || e.httpExec == nil || e.wsExec == nil {
 		return nil, fmt.Errorf("codex auto executor: executor is nil")
 	}
+	if codexvideo.Active(ctx) {
+		if cliproxyexecutor.RequiredUpstreamWebsocket(ctx) {
+			return nil, cliproxyexecutor.NewUpstreamWebsocketReplayRequiredError()
+		}
+		cliproxyexecutor.ReportUpstreamWebsocket(ctx, false)
+		return e.httpExec.ExecuteStream(ctx, auth, req, opts)
+	}
 	if codexWebsocketRequestTooLarge(req.Payload) {
 		helps.LogWithRequestID(ctx).Infof("codex websockets: upstream request is too large for websocket bytes=%d limit=%d; using POST/SSE", len(req.Payload), codexWebsocketRequestSizeLimit)
 		cliproxyexecutor.ReportUpstreamWebsocket(ctx, false)
@@ -301,7 +321,7 @@ func (e *CodexAutoExecutor) executeNativeStream(ctx context.Context, auth *clipr
 		}
 		return cliproxyexecutor.ReleaseSessionAfterStream(ctx, result, release), nil
 	}
-	if cliproxyexecutor.DownstreamWebsocket(ctx) && codexWebsocketsEnabled(auth) {
+	if opts.Alt != "responses/compact" && codexShouldUseWebsockets(ctx, auth, opts) {
 		return e.wsExec.ExecuteStream(ctx, auth, req, opts)
 	}
 	if cliproxyexecutor.RequiredUpstreamWebsocket(ctx) {
@@ -394,36 +414,62 @@ func (e *CodexAutoExecutor) prepareForcedWebsocket(ctx context.Context, req clip
 	return ctx, opts, release
 }
 
+func codexShouldUseWebsockets(ctx context.Context, auth *cliproxyauth.Auth, opts cliproxyexecutor.Options) bool {
+	if isCodexOpenAIImageRequest(opts) {
+		return false
+	}
+	if cliproxyexecutor.DownstreamWebsocket(ctx) {
+		return codexWebsocketsEnabled(auth)
+	}
+	return codexHTTPToWebsocketsEnabled(auth)
+}
+
 func codexWebsocketsEnabled(auth *cliproxyauth.Auth) bool {
-	if auth == nil {
+	return codexAuthBoolFlag(auth, "websockets")
+}
+
+func codexHTTPToWebsocketsEnabled(auth *cliproxyauth.Auth) bool {
+	return codexAuthBoolFlag(auth, cliproxyauth.AttributeHTTPToWebsockets)
+}
+
+func codexAuthBoolFlag(auth *cliproxyauth.Auth, key string) bool {
+	enabled, _ := auth.BoolOption(key)
+	return enabled
+}
+
+func shouldFallbackCodexHTTPOnDialFailure(respHS *http.Response) bool {
+	if respHS == nil {
 		return false
 	}
-	if len(auth.Attributes) > 0 {
-		if raw := strings.TrimSpace(auth.Attributes["websockets"]); raw != "" {
-			parsed, errParse := strconv.ParseBool(raw)
-			if errParse == nil {
-				return parsed
-			}
-		}
-	}
-	if len(auth.Metadata) == 0 {
-		return false
-	}
-	raw, ok := auth.Metadata["websockets"]
-	if !ok || raw == nil {
-		return false
-	}
-	switch v := raw.(type) {
-	case bool:
-		return v
-	case string:
-		parsed, errParse := strconv.ParseBool(strings.TrimSpace(v))
-		if errParse == nil {
-			return parsed
-		}
+	switch respHS.StatusCode {
+	case http.StatusUpgradeRequired,
+		http.StatusNotFound,
+		http.StatusMethodNotAllowed,
+		http.StatusNotImplemented,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable:
+		return true
 	default:
+		return false
 	}
-	return false
+}
+
+func stripWebsocketUpgradeResponseHeaders(headers http.Header) {
+	if headers == nil {
+		return
+	}
+	for _, value := range headers.Values("Connection") {
+		for name := range strings.SplitSeq(value, ",") {
+			headers.Del(strings.TrimSpace(name))
+		}
+	}
+	headers.Del("Upgrade")
+	headers.Del("Connection")
+	for key := range headers {
+		if strings.HasPrefix(strings.ToLower(key), "sec-websocket-") {
+			headers.Del(key)
+		}
+	}
 }
 
 // SupportsApplyPatch requires both selectable transports to support the tool.

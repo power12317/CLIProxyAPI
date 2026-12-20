@@ -241,7 +241,7 @@ func (c *deferredRequestBodyCapture) Read(payload []byte) (int, error) {
 			} else if writtenBuf != len(buffered) {
 				c.captureErr = io.ErrShortWrite
 			}
-			c.memBuf.Reset()
+			c.memBuf = bytes.Buffer{}
 			if c.captureErr != nil {
 				if errClose := c.file.Close(); errClose != nil {
 					c.captureErr = fmt.Errorf("%v; close capture file: %w", c.captureErr, errClose)
@@ -352,7 +352,7 @@ func (c *deferredRequestBodyCapture) Cleanup() {
 	if errFinish := c.Finish(); errFinish != nil {
 		log.WithError(errFinish).Warn("failed to finish deferred request body capture")
 	}
-	c.memBuf.Reset()
+	c.memBuf = bytes.Buffer{}
 	if c.source == nil {
 		return
 	}
@@ -565,9 +565,12 @@ func decodeCapturedZstdRequestBodyWithLimit(raw []byte, limit int64) ([]byte, bo
 }
 
 // shouldLogRequest determines whether the request should be logged.
-// It skips management endpoints to avoid leaking secrets but allows
-// all other routes, including module-provided ones, to honor request-log.
+// Skip management endpoints and media uploads to avoid leaking sensitive data.
 func shouldLogRequest(path string) bool {
+	// Never spool uploaded media, including on malformed multipart requests.
+	if path == "/v1/files" {
+		return false
+	}
 	if strings.HasPrefix(path, "/v0/management") || strings.HasPrefix(path, "/v8/management") || strings.HasPrefix(path, "/management") {
 		return false
 	}
