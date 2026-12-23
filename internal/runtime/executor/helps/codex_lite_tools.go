@@ -23,8 +23,12 @@ func CodexImageTool(tool ojson.Result, namespace string) bool {
 }
 
 func codexToolDeclarationLists(body []byte) []ojson.Result {
-	lists := []ojson.Result{ojson.GetBytes(body, "tools")}
-	for _, item := range ojson.GetBytes(body, "input").Array() {
+	return codexToolLists(ojson.GetBytesNoCopy(body, "tools"), ojson.GetBytesNoCopy(body, "input").Array())
+}
+
+func codexToolLists(tools ojson.Result, input []ojson.Result) []ojson.Result {
+	lists := []ojson.Result{tools}
+	for _, item := range input {
 		if item.Get("type").String() == "additional_tools" {
 			lists = append(lists, item.Get("tools"))
 		}
@@ -34,7 +38,19 @@ func codexToolDeclarationLists(body []byte) []ojson.Result {
 
 // HasCodexImageTool checks declarations in both top-level and additional_tools lists.
 func HasCodexImageTool(body []byte) bool {
-	for _, list := range codexToolDeclarationLists(body) {
+	return hasCodexImageTool(codexToolDeclarationLists(body))
+}
+
+// HasCodexImageToolDoc includes caller-owned additional tool declarations.
+func HasCodexImageToolDoc(doc *ojson.Doc, items []ojson.Result) bool {
+	if items == nil {
+		items = doc.Get("input").Array()
+	}
+	return hasCodexImageTool(codexToolLists(doc.Get("tools"), items))
+}
+
+func hasCodexImageTool(lists []ojson.Result) bool {
+	for _, list := range lists {
 		for _, tool := range list.Array() {
 			if CodexImageTool(tool, "") {
 				return true

@@ -115,6 +115,14 @@ func (s *codexSessionInstructionStore) load(ctx context.Context, key, candidate 
 }
 
 func codexInstructionKey(req cliproxyexecutor.Request, opts cliproxyexecutor.Options) string {
+	scope := codexSessionScope(req, opts)
+	if scope == "" {
+		return ""
+	}
+	return "cpa:codex:session-instructions:v1:" + scope
+}
+
+func codexCallerHash(req cliproxyexecutor.Request, opts cliproxyexecutor.Options) string {
 	caller, _ := opts.Metadata[cliproxyexecutor.CallerScopeMetadataKey].(string)
 	if caller == "" {
 		caller, _ = req.Metadata[cliproxyexecutor.CallerScopeMetadataKey].(string)
@@ -123,11 +131,19 @@ func codexInstructionKey(req cliproxyexecutor.Request, opts cliproxyexecutor.Opt
 	if caller == "" || len(caller) > 256 {
 		return ""
 	}
+	return kvstore.HashKeyPart(caller)
+}
+
+func codexSessionScope(req cliproxyexecutor.Request, opts cliproxyexecutor.Options) string {
+	caller := codexCallerHash(req, opts)
+	if caller == "" {
+		return ""
+	}
 	sessionID := ExplicitCodexInstructionSession(opts.Headers)
 	if sessionID == "" {
 		return ""
 	}
-	return "cpa:codex:session-instructions:v1:" + kvstore.HashKeyPart(caller) + ":" + kvstore.HashKeyPart(sessionID)
+	return caller + ":" + kvstore.HashKeyPart(sessionID)
 }
 
 // ExplicitCodexInstructionSession is the shared logical ID for the instruction
@@ -185,14 +201,58 @@ func ReserveCodexSessionInstructions(ctx context.Context, body []byte, req clipr
 	if opts.SourceFormat != sdktranslator.FormatOpenAIResponse || !ojson.GetBytesNoCopy(body, "instructions").Exists() {
 		return body
 	}
+	doc := ojson.NewDoc(body)
+	ReserveCodexSessionInstructionsDoc(ctx, doc, req, opts, armed)
+	return doc.Bytes()
+}
+
+// ReserveCodexSessionInstructionsDoc keeps managed instructions out of the user payload.
+func ReserveCodexSessionInstructionsDoc(ctx context.Context, doc *ojson.Doc, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, armed bool) {
+	if doc == nil || opts.SourceFormat != sdktranslator.FormatOpenAIResponse || !doc.Get("instructions").Exists() {
+		return
+	}
 	raw := ojson.GetBytesNoCopy(req.Payload, "@this")
 	incremental := raw.Get("previous_response_id").String() != "" || raw.Get("type").String() == "response.append"
 	if !raw.Get(codexSessionInstructionPath).Exists() && !(incremental && (armed || cliproxyexecutor.ImplicitSessionInstructionReuse(ctx))) {
-		return body
+		return
 	}
-	doc := ojson.NewDoc(body)
 	_ = doc.Delete("instructions")
-	return doc.Bytes()
+}
+
+// ValidateCodexSessionInstructionMarkerDoc verifies the finalized doc does not contain
+// the reserved session instructions marker without materializing a contiguous byte copy.
+func ValidateCodexSessionInstructionMarkerDoc(doc *ojson.Doc, from sdktranslator.Format) error {
+	if doc == nil || from != sdktranslator.FormatOpenAIResponse || !doc.Get("client_metadata").Exists() {
+		return nil
+	}
+	if doc.Get(codexSessionInstructionPath).Exists() {
+		return &codexSessionInstructionError{http.StatusBadRequest, "outbound payload contains the reserved session instructions marker"}
+	}
+	hasMarker, errScan := docHasCodexSessionInstructionMarker(doc)
+	if errScan == nil && hasMarker {
+		return &codexSessionInstructionError{http.StatusBadRequest, "outbound payload contains the reserved session instructions marker"}
+	}
+	return nil
+}
+
+func codexInstructionFieldsUnique(root ojson.Result, fields ...string) bool {
+	var seen uint32
+	unique := true
+	root.ForEach(func(key, _ ojson.Result) bool {
+		for i, field := range fields {
+			if key.String() == field {
+				bit := uint32(1) << i
+				if seen&bit != 0 {
+					unique = false
+					return false
+				}
+				seen |= bit
+				break
+			}
+		}
+		return true
+	})
+	return unique
 }
 
 // PrepareCodexSessionInstructions runs after built-in payload transformations and
@@ -405,6 +465,24 @@ func (t *CodexInstructionTurn) ValidateOutbound(body []byte, from sdktranslator.
 	}
 	if t.control != nil {
 		t.control.BaselineDigest = t.digest
+	}
+	return nil
+}
+
+// CheckFinalDoc mirrors CheckFinal directly on a finalized doc without flattening it.
+func (t *CodexInstructionTurn) CheckFinalDoc(doc *ojson.Doc) error {
+	if !t.checkParent {
+		return nil
+	}
+	if doc == nil {
+		return codexSessionInstructionsReplay()
+	}
+	unique, errScan := docTopLevelKeysUnique(doc, "previous_response_id", "input", "type", "instructions")
+	if errScan != nil || !unique || doc.Get("previous_response_id").String() != t.parent {
+		return codexSessionInstructionsReplay()
+	}
+	if t.managed && t.parent == "" && (t.control == nil || !t.control.Incremental()) && !codexSessionInstructionPrefix(doc.Get("input.0"), t.digest) {
+		t.digest = ""
 	}
 	return nil
 }

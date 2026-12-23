@@ -219,6 +219,7 @@ type WebSocketResponseEvent struct {
 	AuthID         string
 	AuthLabel      string
 	AuthType       string
+	AccountID      string
 	EventType      string
 	Payload        []byte
 	Metadata       map[string]any
@@ -401,6 +402,9 @@ type StreamChunk struct {
 	Incomplete bool
 	// UpstreamResponseError marks a terminal Err derived from the provider response.
 	UpstreamResponseError bool
+	// PairedTerminalError reports that this payload chunk is immediately followed
+	// by a paired terminal StreamChunk.Err on the same stream.
+	PairedTerminalError bool
 	// Err reports any terminal error encountered while producing chunks.
 	Err error
 }

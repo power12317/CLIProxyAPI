@@ -2,7 +2,6 @@ package auth
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -14,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -389,6 +390,9 @@ func WithCodexClientSystemMetadata(opts *cliproxyexecutor.Options, payload []byt
 	if opts == nil || len(payload) == 0 {
 		return
 	}
+	if !ojson.GetBytesNoCopy(payload, "client_metadata.x-codex-turn-metadata").Exists() {
+		return
+	}
 	var document map[string]any
 	if json.Unmarshal(payload, &document) != nil || document == nil {
 		return
@@ -659,6 +663,7 @@ func (m *Manager) ReconcileRegistryModelStates(ctx context.Context, authID strin
 					continue
 				}
 				clonedState := state.Clone()
+				promoteExpiredModelCooldownWatermarks(clonedState, now)
 				resetModelState(clonedState, now)
 				candidateAuth.ModelStates[modelKey] = clonedState
 				candidateChanged = true
@@ -955,7 +960,7 @@ func (m *Manager) migrateAuthAliasModelStatesLocked(auth *Auth, supportedModels 
 		if working == nil {
 			working = &Auth{Provider: auth.Provider, ModelStates: cloneModelStates(auth.ModelStates)}
 		}
-		if state != nil && (!modelStateIsClean(state) || isModelStateActiveCooldown(state, now)) {
+		if state != nil && (!modelStateIsClean(state) || isModelStateActiveCooldown(state, now) || modelStateHasRecoveryWatermarks(state)) {
 			mergeOrSetModelState(working, targetKey, state)
 		}
 		delete(working.ModelStates, stateKey)
@@ -1594,6 +1599,9 @@ func latestCandidateErrorForModel(auths []*Auth, selectionModelFunc func(*Auth) 
 
 func schedulerAttributeSensitive(key string) bool {
 	key = strings.ToLower(strings.TrimSpace(key))
+	if key == AttributeConfiguredAccountID {
+		return true
+	}
 	normalized := strings.NewReplacer("-", "_", ".", "_", " ", "_").Replace(key)
 	compact := strings.NewReplacer("_", "", "-", "", ".", "", " ", "").Replace(key)
 	for _, fragment := range []string{
