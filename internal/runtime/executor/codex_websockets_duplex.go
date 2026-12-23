@@ -611,6 +611,10 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					}
 					return emitDuplexError(status, errType, "", "", compactionErr.Error(), eventID)
 				}
+				var agentErr *helps.SIWCAgentInputError
+				if errors.As(errPrepare, &agentErr) {
+					return emitDuplexError(agentErr.StatusCode(), "invalid_request_error", "", "input", agentErr.Error(), eventID)
+				}
 				if status := helps.CodexSessionInstructionErrorStatus(errPrepare); status != 0 {
 					errType := "invalid_request_error"
 					if status >= 500 {
@@ -635,6 +639,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				fail(fmt.Errorf("too many outstanding response.create requests"))
 				return false
 			}
+			sess.bindSIWCCollaboration(conn, prepared.collaboration)
 			prepared.sessionReceipt = sess.sessionInstructions.Sent(conn, prepared.sessionInstructions)
 			pending = append(pending, prepared)
 			consumedPayload = nil // pending owns it now, including a possibly partial write
@@ -763,6 +768,12 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					helps.StripCodexSessionInstructionMarker(steerDoc, opts.SourceFormat)
 					if codexUseSIWCForRequest(ctx, auth, steerHeaders) {
 						thinking.StripConfigurationUpdatesDoc(steerDoc)
+						if _, _, _, errAgent := helps.PrepareCodexCollaboration(steerDoc, nil, streamCtx, steerHeaders, e.cfg, auth, false, true); errAgent != nil {
+							if !emitDuplexError(http.StatusBadRequest, "invalid_request_error", "", "input", errAgent.Error(), strings.Clone(steerDoc.Get("event_id").String())) {
+								return
+							}
+							continue
+						}
 					}
 					steerCtx := helps.WithPayloadFinalizer(streamCtx, helps.NewPayloadFinalizer(e.cfg, "codex-websockets", thinking.ParseSuffix(req.Model).ModelName, "codex", "", steerReq.Payload, steerReq, steerOpts, auth))
 					helps.FinalizePayloadDoc(steerCtx, steerDoc)
@@ -1117,7 +1128,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					// The conductor records the original classification without replaying
 					// this already-started stream on another credential.
 					reporter.PublishFailure(ctx, credentialErr)
-					if send(cliproxyexecutor.StreamChunk{Payload: payload}) {
+					if send(cliproxyexecutor.StreamChunk{Payload: payload, PairedTerminalError: true}) {
 						send(cliproxyexecutor.StreamChunk{Err: credentialErr})
 					}
 					return
@@ -1166,7 +1177,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				eventPrepared.turnState.LogResponse(ctx, e.cfg, true)
 			}
 			restoreMultiAgent := !eventPrepared.multiAgentV2Conflict && (eventPrepared.optimizeMultiAgentV2 || sess.isMultiAgentV2Optimized(conn))
-			payload = helps.RestoreCodexMultiAgentV2Response(payload, restoreMultiAgent)
+			payload = eventPrepared.collaboration.Restore(payload, restoreMultiAgent)
 			// Parse and invalidate replay for every rejected request, using the
 			// metadata that belongs to this event. Only the first rejection can
 			// enter conductor bootstrap retry; later failures stay on this socket.

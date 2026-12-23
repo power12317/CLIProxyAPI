@@ -93,21 +93,21 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 	if len(opts.OriginalRequest) > 0 {
 		originalPayload = opts.OriginalRequest
 	}
-	hasPayloadRules := helps.HasConfiguredPayloadRules(e.cfg)
+	hasPayloadRules, useOriginalDoc := prepareCodexOriginalPayloadMode(e.cfg, "codex-websockets", baseModel, to.String(), originalPayload, req.Payload, req, opts, auth, !useSIWC)
 	var translateOriginalPayload []byte
 	if hasPayloadRules {
 		translateOriginalPayload = originalPayload
 	}
-	officialCodexRequest := codexOfficialRequest(originalPayload, req.Payload)
+
 	targetModel := resolveResponsesSignatureTargetModel(baseModel, req, opts)
-	originalTranslated, body, updatesChanged, err := translateCodexRequestPairContext(ctx, from, to, targetModel, translateOriginalPayload, req.Payload, false, opts.Headers, isCompat)
+	originalTranslated, doc, inputItems, updatesChanged, err := translateCodexRequestPairDocWithUpdateIntentContext(ctx, from, to, targetModel, translateOriginalPayload, req.Payload, false, isCompat)
 	if err != nil {
 		return resp, err
 	}
 	if hasPayloadRules {
 		originalTranslated = helps.SetStringIfDifferent(originalTranslated, "model", baseModel)
 	}
-	doc := ojson.NewDoc(body)
+	preserveCodexProtocolDoc(doc, req.Payload, opts.Headers)
 	if shouldPreserveFullCodexOpenAIInclude(ctx, auth, baseURL, opts.Headers) {
 		if hasPayloadRules {
 			originalTranslated = helps.PreserveCodexOpenAIResponsesInclude(originalTranslated, originalPayload, from)
@@ -118,7 +118,7 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 		if hasPayloadRules {
 			originalTranslated = helps.NormalizeCodexInputAudio(originalTranslated)
 		}
-		helps.NormalizeCodexInputAudioDoc(doc)
+		inputItems, _ = helps.NormalizeCodexInputAudioDocWithItems(doc, inputItems)
 	}
 	normalizeCodexOutputBudgetDoc(doc)
 	if !cliproxyexecutor.DownstreamWebsocket(ctx) && codexHTTPToWebsocketsEnabled(auth) && (e.cfg == nil || !e.cfg.Codex.ForceWebsocket) {
@@ -126,54 +126,64 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 	}
 	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
 
-	if err = helps.ApplyRequestThinkingDoc(doc, req, opts, from.String(), to.String(), e.Identifier(), updatesChanged); err != nil {
+	persistent, inputItems, err := helps.ApplyCodexRequestThinkingDocWithItems(doc, inputItems, req, opts, to, codexTargetsChatGPTBackend(ctx, auth, baseURL, opts.Headers), updatesChanged)
+	if err != nil {
 		return resp, err
 	}
-	body = doc.Bytes()
-
-	requestPath := helps.PayloadRequestPath(opts)
-	body = helps.NormalizeCodexServiceTier(body)
-	body = helps.ApplyCodexFastMode(body, e.cfg)
-	hasExplicitInstructions := ojson.GetBytes(req.Payload, "instructions").Exists() && strings.TrimSpace(ojson.GetBytes(req.Payload, "instructions").String()) != ""
-	finalizePayload := helps.NewPayloadFinalizer(e.cfg, "codex-websockets", baseModel, to.String(), "", originalTranslated, req, opts, auth)
-	body = helps.SetStringIfDifferent(body, "model", baseModel)
-	body = helps.SetBoolIfDifferent(body, "stream", true)
-	body, _ = ojson.DeleteBytes(body, "prompt_cache_retention")
-	body, _ = ojson.DeleteBytes(body, "safety_identifier")
+	var originalDoc *ojson.Doc
+	if useOriginalDoc {
+		originalDoc = doc
+	}
+	helps.NormalizeCodexServiceTierDoc(doc)
+	helps.ApplyCodexFastModeDoc(doc, e.cfg)
+	instructionsResult := ojson.GetBytesNoCopy(req.Payload, "instructions")
+	hasExplicitInstructions := instructionsResult.Exists() && strings.TrimSpace(instructionsResult.String()) != ""
+	finalizePayload := helps.NewPayloadFinalizerWithOriginalDoc(e.cfg, "codex-websockets", baseModel, to.String(), "", originalTranslated, originalDoc, req, opts, auth)
+	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
+	helps.SetBoolIfDifferentDoc(doc, "stream", true)
+	_ = doc.Delete("prompt_cache_retention")
+	_ = doc.Delete("safety_identifier")
 	toolHeaders := codexToolPolicyHeaders(auth, opts.Headers, baseModel)
-	body = ensureWebSearchToolForHistory(body, opts.Headers)
+	inputItems, _ = ensureWebSearchToolForHistoryDocWithItems(doc, inputItems, opts.Headers)
 	if !useSIWC {
-		body = normalizeCodexInstructions(body, nativeRequest)
-		if ojson.GetBytes(body, "client_metadata.ws_request_header_x_openai_internal_codex_responses_lite").Exists() {
-			body = ensureCodexResponsesLiteMirror(body, toolHeaders)
-		}
-		body = helps.ReserveCodexSessionInstructions(ctx, body, req, opts, sess != nil && sess.sessionInstructions.Armed())
-		body, err = applyCodexImageGenerationPolicy(body, baseModel, auth, e.cfg, toolHeaders, requestPath, officialCodexRequest, originalPayload)
+		normalizeCodexInstructionsDoc(doc, nativeRequest)
+
+		doc, inputItems, err = applyCodexToolPolicyDoc(ctx, doc, inputItems, auth, e.cfg, toolHeaders, baseModel, req, opts, originalPayload, sess != nil && sess.sessionInstructions.Armed())
 		if err != nil {
 			return resp, err
 		}
 	}
-	body = normalizeCodexWebsocketParallelToolCalls(body, toolHeaders, officialCodexRequest)
-	body = helps.NormalizeCodexToolSchemas(body)
-	multiAgentV2Conflict := helps.HasCodexMultiAgentV2NamespaceConflict(body)
-	body, optimizeMultiAgentV2 := helps.OptimizeCodexMultiAgentV2RequestForAuth(ctx, opts.Headers, body, e.cfg, auth, isCompat)
-	body, replayScope, errReplay := applyCodexReasoningReplayCacheRequired(ctx, from, req, opts, body)
+	normalizeCodexWebsocketParallelToolCallsDoc(doc, toolHeaders)
+	helps.NormalizeCodexToolSchemasDoc(doc)
+	multiAgentV2Conflict := helps.HasCodexMultiAgentV2NamespaceConflictDocWithItems(doc, inputItems)
+	inputItems, optimizeMultiAgentV2, collaboration, errCollab := helps.PrepareCodexCollaboration(doc, inputItems, ctx, opts.Headers, e.cfg, auth, isCompat, useSIWC)
+	if errCollab != nil {
+		return resp, errCollab
+	}
+	replayScope, replayChanged, errReplay := applyCodexReasoningReplayCacheRequiredDocWithItems(ctx, from, req, opts, doc, inputItems)
 	if errReplay != nil {
 		return resp, errReplay
 	}
-	doc = ojson.NewDoc(body)
-	inputItems, _ := sanitizeOpenAIResponsesReasoningEncryptedContentWithCompatModelAndBaseURLItemsDoc(ctx, "codex websockets executor", doc, isCompat, targetModel, baseURL)
-
+	if replayChanged {
+		inputItems = nil
+	}
+	replayScope.persistent = persistent
+	inputItems, _ = sanitizeOpenAIResponsesReasoningEncryptedContentWithCompatModelAndBaseURLItemsDocWithItems(ctx, "codex websockets executor", doc, inputItems, isCompat, targetModel, baseURL)
 	wsHeaders, _, errPromptCache := applyCodexPromptCacheHeadersWithContextDoc(ctx, from, req, doc, opts.Headers)
 	if errPromptCache != nil {
 		return resp, errPromptCache
 	}
-	body = doc.Bytes()
-	upstreamBody := body
+	// Keep the header projection separate until the final frame is serialized.
+	upstreamBody := codexRequestMetadata(doc)
+	for _, key := range []string{"prompt_cache_key", "thread_id", "session_id"} {
+		if v := doc.Get(key); v.Exists() {
+			upstreamBody, _ = ojson.SetRawBytes(upstreamBody, key, []byte(v.Raw))
+		}
+	}
 	var oauthIdentity helps.CodexOAuthIdentity
 	officialOAuthRequest := false
 	if !useSIWC && helps.CodexAuthUsesOAuthCookieJar(auth) && helps.IsOfficialCodexRequest(upstreamBody) {
-		upstreamBody, oauthIdentity, officialOAuthRequest = helps.ApplyCodexOAuthFidelity(upstreamBody, codexInstallationAccountID(auth), codexInstallationCredentialSystem(auth), codexDeviceConvergenceEnabled(e.cfg))
+		upstreamBody, oauthIdentity, officialOAuthRequest = helps.ApplyCodexOAuthFidelity(doc.Bytes(), codexInstallationAccountID(auth), codexInstallationCredentialSystem(auth), codexDeviceConvergenceEnabled(e.cfg))
 	}
 	upstreamBody = ensureCodexResponsesLiteMirror(upstreamBody, toolHeaders)
 	reporter.SetCodexFastMode(e.cfg)
@@ -200,22 +210,39 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 		return resp, errTicket
 	}
 	upstreamBody = helps.ApplyCodexTurnStateTicketBody(auth, e.cfg.Codex.EffectiveTurnStateTicket(), baseModel, upstreamBody)
-	doc = ojson.NewDoc(upstreamBody)
-	sanitizeCachedCodexIDs(doc, body, upstreamBody, inputItems)
-	upstreamBody = doc.Bytes()
-	if useSIWC {
-		upstreamBody = applyCodexSIWCWebsocketBodyRules(upstreamBody, hasExplicitInstructions, cliproxyexecutor.Options{KeepTopLevelEffort: thinking.HasThinkingSuffix(req.Model)})
+	if officialOAuthRequest {
+		doc = ojson.NewDoc(upstreamBody)
+		inputItems = nil
+	} else {
+		for _, key := range []string{"client_metadata.x-codex-turn-state", "client_metadata.ws_request_header_x_openai_internal_codex_responses_lite"} {
+			if v := ojson.GetBytesNoCopy(upstreamBody, key); v.Exists() {
+				_ = doc.SetRaw(key, v.Raw)
+			}
+		}
 	}
-	doc = ojson.NewDoc(upstreamBody)
+	if inputItems != nil {
+		helps.SanitizeCodexInputItemIDsDocWithItems(doc, inputItems)
+	} else {
+		helps.SanitizeCodexInputItemIDsDoc(doc)
+	}
+
+	if useSIWC {
+		applyCodexSIWCWebsocketBodyRulesDoc(doc, hasExplicitInstructions, cliproxyexecutor.Options{KeepTopLevelEffort: thinking.HasThinkingSuffix(req.Model)})
+	}
 	sessionInstructions, errSession := e.prepareSessionInstructions(ctx, doc, auth, req, opts, sess, wsURL, useSIWC)
 	if errSession != nil {
 		return resp, errSession
 	}
+	if err = persistent.Apply(ctx, doc, req, opts, false); err != nil {
+		return resp, err
+	}
 	finalizePayload.FinalizeDoc(doc)
+	collaboration.ConfirmTools(doc)
 	upstreamBody = doc.Bytes()
 	if errFinal := sessionInstructions.ValidateOutbound(upstreamBody, from); errFinal != nil {
 		return resp, errFinal
 	}
+	body := upstreamBody
 	upstreamModel := strings.TrimSpace(ojson.GetBytes(upstreamBody, "model").String())
 	if upstreamModel != "" && upstreamModel != baseModel {
 		reporter.SetUpstreamModel(upstreamModel)
@@ -386,12 +413,12 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 				}
 				readCh = sess.activate(conn)
 				restoreMultiAgentV2 = !multiAgentV2Conflict && (optimizeMultiAgentV2 || sess.isMultiAgentV2Optimized(conn))
-				wsReqBodyRetry := frameCodexWebsocketRequestBody(upstreamBody)
+
 				helps.RecordAPIWebsocketRequest(ctx, e.cfg, helps.UpstreamRequestLog{
 					URL:       wsURL,
 					Method:    "WEBSOCKET",
 					Headers:   wsHeaders.Clone(),
-					Body:      sessionInstructions.LogBody(wsReqBodyRetry),
+					Body:      sessionInstructions.LogBody(wsReqBody),
 					Provider:  e.Identifier(),
 					AuthID:    authID,
 					AuthLabel: authLabel,
@@ -404,8 +431,8 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 				reporter.StartResponseTTFT()
 				sessionReceipt = sess.sessionInstructions.Sent(conn, sessionInstructions)
 				cliproxyexecutor.MarkUpstreamAttempt(ctx)
-				if errSendRetry := writeCodexWebsocketRequest(ctx, sess, conn, closer, wsReqBodyRetry); errSendRetry == nil {
-					wsReqBody = wsReqBodyRetry
+				if errSendRetry := writeCodexWebsocketRequest(ctx, sess, conn, closer, wsReqBody); errSendRetry == nil {
+
 				} else {
 					errSendRetry = mapCodexWebsocketWriteError(sess, connRetry, errSendRetry)
 					e.invalidateUpstreamConn(sess, connRetry, "send_error", errSendRetry)
@@ -429,6 +456,7 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 		}
 	}
 
+	sess.bindSIWCCollaboration(conn, collaboration)
 	if optimizeMultiAgentV2 || multiAgentV2Conflict {
 		sess.setMultiAgentV2Optimized(conn, optimizeMultiAgentV2 && !multiAgentV2Conflict)
 	}
@@ -467,7 +495,7 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 		helps.RecordCodexTurnStateTicketOnEvent(auth, e.cfg.Codex.EffectiveTurnStateTicket(), baseModel, payload)
 		helps.AppendCodexAPIWebsocketResponse(ctx, e.cfg, payload)
 		helps.EmitWebSocketResponseEvent(ctx, opts, auth, e.Identifier(), req.Model, payload)
-		payload = helps.RestoreCodexMultiAgentV2Response(payload, restoreMultiAgentV2)
+		payload = collaboration.Restore(payload, restoreMultiAgentV2)
 
 		if wsErr, ok := parseCodexWebsocketErrorWithCooling(payload, e.modelLevelCooling()); ok {
 			if sess != nil {

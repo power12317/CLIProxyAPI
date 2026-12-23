@@ -78,6 +78,7 @@ type codexWebsocketSession struct {
 	connCfg                   *config.Config
 	hasConnCfg                bool
 	multiAgentV2OptimizedConn *websocket.Conn
+	siwcPlainTools            uint8
 	lifecycleBindMu           sync.Mutex
 	lifecycle                 cliproxyexecutor.ExecutionLifecycle
 	lifecycleModel            string
@@ -373,6 +374,23 @@ func (s *codexWebsocketSession) writeMessage(conn *websocket.Conn, msgType int, 
 		}
 	}
 	return w.Close()
+}
+
+// Snapshot the protocol per turn. A later overlapping create must not change
+// how an earlier response is interpreted. Never inherit across reconnection.
+func (s *codexWebsocketSession) bindSIWCCollaboration(conn *websocket.Conn, turn *helps.SIWCCollaboration) {
+	if s == nil || conn == nil || turn == nil {
+		return
+	}
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	if s.conn != conn {
+		return
+	}
+	if turn.Inherit && s.multiAgentV2OptimizedConn == conn {
+		turn.InheritTools(s.siwcPlainTools)
+	}
+	s.siwcPlainTools = turn.PlainTools
 }
 
 func (s *codexWebsocketSession) setMultiAgentV2Optimized(conn *websocket.Conn, optimized bool) {

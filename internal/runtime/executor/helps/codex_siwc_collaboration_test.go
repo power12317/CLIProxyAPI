@@ -1,0 +1,144 @@
+package helps
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+)
+
+const siwcTestTools = `[{"type":"namespace","name":"collaboration","tools":[{"type":"function","name":"spawn_agent","parameters":{"properties":{"message":{"type":"string","encrypted":true},"task_name":{"type":"string"}}}},{"type":"function","name":"send_message","parameters":{"properties":{"message":{"type":"string","encrypted":true}}}},{"type":"function","name":"followup_task","parameters":{"properties":{"message":{"type":"string","encrypted":true}}}},{"type":"function","name":"wait_agent"}]},{"type":"function","name":"send_message","parameters":{"properties":{"message":{"type":"string","encrypted":true}}}}]`
+
+func TestSIWCCollaborationRequest(t *testing.T) {
+	for _, lite := range []bool{false, true} {
+		for _, opt := range []bool{false, true} {
+			cfg := &config.Config{}
+			cfg.Client.Codex.OptimizeMultiAgentV2 = opt
+			doc := ojson.NewDocString(`{"multi_agent":true,"tool_choice":{"type":"function","name":"spawn_agent","namespace":"collaboration"},"input":[{"id":"m_1","type":"agent_message","author":"/root","recipient":"/root/a","internal_chat_message_metadata_passthrough":{"foo":1},"content":[{"type":"input_text","text":"NEW_TASK"},{"type":"input_text","text":" keep exactly "}]},{"type":"function_call","namespace":"collaboration","name":"send_message","call_id":"c","arguments":"{}"},{"type":"function_call_output","call_id":"c","output":"collaboration-optimize"},{"type":"function_call","name":"spawn_agent","call_id":"user"}]}`)
+			path := "tools"
+			if lite {
+				path = "input.4.tools"
+				_ = doc.Set("input.4.type", "additional_tools")
+			}
+			_ = doc.SetRaw(path, siwcTestTools)
+			items, optimized, state, err := PrepareCodexCollaboration(doc, doc.Get("input").Array(), context.Background(), http.Header{}, cfg, nil, false, true)
+			if err != nil || !optimized || items != nil {
+				t.Fatalf("prepare: %v", err)
+			}
+			if doc.Get(path+".0.name").String() != siwcCollaborationAlias || doc.Get(path+".0.tools.0.parameters.properties.task_name.type").String() != "string" || !doc.Get(path+".1.parameters.properties.message.encrypted").Bool() {
+				t.Fatal("unrelated schema changed")
+			}
+			for _, i := range []string{"0", "1", "2"} {
+				if doc.Get(path + ".0.tools." + i + ".parameters.properties.message.encrypted").Exists() {
+					t.Fatal("encrypted declaration")
+				}
+			}
+			if doc.Get("input.0.type").String() != "message" || doc.Get("input.0.role").String() != "user" || !strings.Contains(doc.Get("input.0.content.0.text").String(), "/root/a") || !strings.HasSuffix(doc.Get("input.0.content.0.text").String(), "NEW_TASK") || doc.Get("input.0.content.1.text").String() != " keep exactly " {
+				t.Fatal("lost task or sender")
+			}
+			for _, field := range []string{"multi_agent", "input.0.author", "input.0.recipient", "input.0.internal_chat_message_metadata_passthrough", "input.0.id", "input.3.namespace"} {
+				if doc.Get(field).Exists() {
+					t.Fatalf("unexpected %s", field)
+				}
+			}
+			if doc.Get("input.1.namespace").String() != siwcCollaborationAlias || doc.Get("tool_choice.namespace").String() != siwcCollaborationAlias || doc.Get("input.2.output").String() != "collaboration-optimize" {
+				t.Fatal("bad call / result mapping")
+			}
+			_ = doc.Set(path+".0.tools.0.parameters.properties.message.encrypted", true)
+			_ = doc.Delete(path + ".0.tools.2")
+			before := doc.String()
+			state.ConfirmTools(doc)
+			if state.PlainTools != siwcMessageTool("send_message") || doc.String() != before {
+				t.Fatal("final payload did not win")
+			}
+		}
+	}
+}
+
+func TestSIWCRejectsOpaqueTaskWithoutLeakingOrRetrying(t *testing.T) {
+	for _, item := range []string{
+		`{"type":"agent_message","content":[{"type":"input_text","text":"NEW_TASK"},{"type":"encrypted_content","encrypted_content":"SENSITIVE"}]}`,
+		`{"type":"agent_message","content":[{"type":"input_text","text":"SENSITIVE","encrypted_content":"hidden"}]}`,
+		`{"type":"agent_message","content":[]}`,
+		`{"type":"function_call","namespace":"collaboration","name":"spawn_agent","encrypted_function_args":["message"],"arguments":"SENSITIVE"}`,
+	} {
+		body := `{"input":[` + item + `]}`
+		for _, siwc := range []bool{true, false} {
+			doc := ojson.NewDocString(body)
+			_, _, _, err := PrepareCodexCollaboration(doc, nil, context.Background(), nil, &config.Config{}, nil, false, siwc)
+			if !siwc {
+				if err != nil || doc.String() != body {
+					t.Fatal("ordinary path changed")
+				}
+				continue
+			}
+			var invalid *SIWCAgentInputError
+			if !errors.As(err, &invalid) || invalid.StatusCode() != 400 || !invalid.IsRequestScoped() || !strings.Contains(err.Error(), "input.0") || strings.Contains(err.Error(), "SENSITIVE") {
+				t.Fatalf("wrong request error %v", err)
+			}
+		}
+	}
+}
+
+func TestSIWCResponseFlagsAndIsolation(t *testing.T) {
+	s := &SIWCCollaboration{PlainTools: 7, renamed: true}
+	for _, name := range []string{"spawn_agent", "send_message", "followup_task", "wait_agent", "interrupt_agent"} {
+		for _, form := range []string{`"namespace":"collaboration-optimize","name":"` + name + `"`, `"name":"collaboration-optimize__` + name + `"`, `"name":"collaboration-optimize.` + name + `"`} {
+			call := `{"type":"function_call","call_id":"c",` + form + `,"arguments":"collaboration-optimize"}`
+			for _, pair := range [][2]string{{`{"type":"response.output_item.added","item":` + call + `}`, "item"}, {`{"type":"response.output_item.done","item":` + call + `}`, "item"}, {`{"type":"response.completed","response":{"output":[` + call + `]}}`, "response.output.0"}, {`{"output":[` + call + `]}`, "output.0"}} {
+				got := ojson.GetBytes(s.Restore([]byte(pair[0]), true), pair[1])
+				if got.Get("namespace").String() != "collaboration" || got.Get("name").String() != name || got.Get("arguments").String() != "collaboration-optimize" || got.Get("call_id").String() != "c" || (got.Get("encrypted_function_args").Raw == "[]") != (siwcMessageTool(name) != 0) {
+					t.Fatalf("unexpected call: %s", got.Raw)
+				}
+			}
+		}
+	}
+	marked := `{"type":"function_call","namespace":"collaboration-optimize","name":"send_message","call_id":"explicit","encrypted_function_args":["message"]}`
+	missing := strings.ReplaceAll(marked, `,"encrypted_function_args":["message"]`, "")
+	for _, call := range []string{marked, missing} {
+		if got := ojson.GetBytes(s.Restore([]byte(call), true), "encrypted_function_args").Raw; got != `["message"]` {
+			t.Fatalf("lost explicit marker %s", got)
+		}
+	}
+	other := &SIWCCollaboration{PlainTools: 7, renamed: true}
+	if got := ojson.GetBytes(other.Restore([]byte(missing), true), "encrypted_function_args").Raw; got != "[]" {
+		t.Fatal("call metadata crossed turns")
+	}
+	custom := `{"type":"function_call","namespace":"other","name":"spawn_agent","arguments":"collaboration-optimize"}`
+	if string(s.Restore([]byte(custom), true)) != custom {
+		t.Fatal("changed user call")
+	}
+}
+
+func TestSIWCFlatShadowAndChoice(t *testing.T) {
+	doc := ojson.NewDocString(`{"input":[{"type":"function_call","name":"collaboration__spawn_agent","arguments":"unchanged"},{"type":"function_call","name":"collaboration.followup_task","call_id":"abc"}],"tool_choice":{"type":"allowed_tools","tools":[{"type":"namespace","name":"collaboration"},{"type":"function","name":"collaboration__spawn_agent"},{"type":"function","namespace":"collaboration","name":"send_message"}]}}`)
+	_ = doc.SetRaw("tools", siwcTestTools)
+	_ = doc.SetRaw("tools.2", `{"name":"collaboration__spawn_agent","type":"function"}`)
+	_, _, _, err := PrepareCodexCollaboration(doc, nil, context.Background(), nil, &config.Config{}, nil, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doc.Get("input.0.namespace").Exists() || doc.Get("input.0.name").String() != "collaboration__spawn_agent" || doc.Get("tool_choice.tools.1.namespace").Exists() {
+		t.Fatal("flat function shadowed")
+	}
+	if doc.Get("input.1.namespace").String() != siwcCollaborationAlias || doc.Get("tool_choice.tools.2.namespace").String() != siwcCollaborationAlias || doc.Get("tool_choice.tools.0.name").String() != siwcCollaborationAlias {
+		t.Fatal("choice or history name not adapted")
+	}
+}
+
+func TestSIWCNonAgentContinuation(t *testing.T) {
+	doc := ojson.NewDocString(`{"previous_response_id":"resp","input":[{"type":"message","role":"user","content":"next"}]}`)
+	before := doc.String()
+	_, _, s, err := PrepareCodexCollaboration(doc, nil, context.Background(), nil, &config.Config{}, nil, false, true)
+	if err != nil || doc.String() != before || !s.Inherit || s.PlainTools != 0 {
+		t.Fatal("unrelated continuation changed")
+	}
+	s.InheritTools(1)
+	if s.PlainTools != 1 || !s.renamed {
+		t.Fatal("missing inherited collaboration tools")
+	}
+}

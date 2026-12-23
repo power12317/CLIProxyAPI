@@ -100,9 +100,9 @@ func parseCodexWebsocketErrorWithCooling(payload []byte, modelLevelCooling bool)
 	}
 
 	out := buildCodexWebsocketErrorPayload(payload, status)
-	_, isAccountQuota, credentialScoped, transientCapacity := codexQuotaErrorScope(out, modelLevelCooling)
+	isUsageLimit, isAccountQuota, credentialScoped, transientCapacity := codexQuotaErrorScope(out, modelLevelCooling)
 	errCode := status
-	if isAccountQuota {
+	if isUsageLimit || isAccountQuota || isCodexModelCooldownError(out) {
 		errCode = http.StatusTooManyRequests
 	}
 	statusError := statusErr{
@@ -112,7 +112,7 @@ func parseCodexWebsocketErrorWithCooling(payload []byte, modelLevelCooling bool)
 		transientRateLimit: transientCapacity && errCode == http.StatusTooManyRequests,
 	}
 	switch ojson.GetBytes(out, "error.code").String() {
-	case "slow_down", "credit_balance_exhausted", "organization_spend_limit_exceeded", "project_spend_limit_exceeded", "bio_policy":
+	case "slow_down", "credit_balance_exhausted", "organization_spend_limit_exceeded", "project_spend_limit_exceeded", "bio_policy", "subscription_sharing_unsupported_capability":
 		statusError = newCodexStatusErrWithCooling(status, out, modelLevelCooling)
 	}
 	// Hint precedence: the quota body reset wins, then the connection-limit
