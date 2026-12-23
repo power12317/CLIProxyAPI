@@ -236,7 +236,9 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 	if err = persistent.Apply(ctx, doc, req, opts, false); err != nil {
 		return resp, err
 	}
-	finalizePayload.FinalizeDoc(doc)
+	if errAudio := helps.FinalizeCodexInput(doc, useSIWC, false, finalizePayload.FinalizeDoc); errAudio != nil {
+		return resp, errAudio
+	}
 	collaboration.ConfirmTools(doc)
 	upstreamBody = doc.Bytes()
 	if errFinal := sessionInstructions.ValidateOutbound(upstreamBody, from); errFinal != nil {

@@ -76,6 +76,11 @@ func codexAudioCaptureUpstream(t *testing.T, requireAudioURL bool) (*httptest.Se
 			return
 		}
 		requests <- body
+		if strings.HasSuffix(r.URL.Path, "/compact") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"cmp_1","object":"response.compaction","output":[]}`)
+			return
+		}
 		if errMsg := validateAudio(body); errMsg != "" {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
@@ -146,6 +151,7 @@ func TestCodexChatInputAudioNormalizedToAudioURL_Issue9030(t *testing.T) {
 		wantAudioURL    string
 		wantNestedData  string
 		wantNestedFmt   string
+		wantSIWCError   bool
 	}{
 		{
 			name:            "codex oauth chat wav becomes audio_url",
@@ -189,15 +195,11 @@ func TestCodexChatInputAudioNormalizedToAudioURL_Issue9030(t *testing.T) {
 			wantNestedFmt:   "wav",
 		},
 		{
-			name:            "codex siwc upstream preserves nested input_audio",
-			authBuilder:     codexSIWCTestAuth,
-			sourceFormat:    sdktranslator.FormatOpenAI,
-			payload:         chatWavPayload,
-			requireAudioURL: false,
-			audioPartIndex:  1,
-			wantPartCount:   2,
-			wantNestedData:  "UklGRg==",
-			wantNestedFmt:   "wav",
+			name:          "codex siwc rejects current nested input_audio locally",
+			authBuilder:   codexSIWCTestAuth,
+			sourceFormat:  sdktranslator.FormatOpenAI,
+			payload:       chatWavPayload,
+			wantSIWCError: true,
 		},
 		{
 			name:         "payload override remains final barrier after audio normalization",
@@ -260,6 +262,13 @@ func TestCodexChatInputAudioNormalizedToAudioURL_Issue9030(t *testing.T) {
 						}
 					} else {
 						_, execErr = exec.Execute(context.Background(), auth, req, opts)
+					}
+					if tc.wantSIWCError {
+						assertSIWCAudioError(t, execErr)
+						if len(requests) != 0 {
+							t.Fatal("current user audio reached SIWC")
+						}
+						return
 					}
 					if execErr != nil {
 						t.Fatalf("execution error: %v", execErr)

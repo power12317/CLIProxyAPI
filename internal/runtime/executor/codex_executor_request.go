@@ -421,7 +421,11 @@ func (e *CodexExecutor) prepareCodexHTTPRequestDocWithInputItems(ctx context.Con
 	} else {
 		helps.SanitizeCodexInputItemIDsDoc(doc)
 	}
-	helps.FinalizePayloadDoc(ctx, doc)
+	if errAudio := helps.FinalizeCodexInput(doc, codexUseSIWCForRequest(ctx, auth, headers), codexCompactionSummaryFromContext(ctx) || strings.HasSuffix(url, "/responses/compact"), func(d *ojson.Doc) {
+		helps.FinalizePayloadDoc(ctx, d)
+	}); errAudio != nil {
+		return nil, errAudio
+	}
 	if errMarker := helps.ValidateCodexSessionInstructionMarkerDoc(doc, from); errMarker != nil {
 		return nil, errMarker
 	}

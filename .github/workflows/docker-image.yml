@@ -39,6 +39,7 @@ jobs:
         run: |
           {
             echo "VERSION=${GITHUB_REF_NAME}"
+            echo "APP_VERSION=${GITHUB_REF_NAME%-fork.*}"
             echo "COMMIT=$(git rev-parse --short HEAD)"
             echo "BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           } >> "$GITHUB_ENV"
@@ -49,7 +50,7 @@ jobs:
           platforms: linux/amd64
           push: true
           build-args: |
-            VERSION=${{ env.VERSION }}
+            VERSION=${{ env.APP_VERSION }}
             COMMIT=${{ env.COMMIT }}
             BUILD_DATE=${{ env.BUILD_DATE }}
           tags: |
@@ -81,6 +82,7 @@ jobs:
         run: |
           {
             echo "VERSION=${GITHUB_REF_NAME}"
+            echo "APP_VERSION=${GITHUB_REF_NAME%-fork.*}"
             echo "COMMIT=$(git rev-parse --short HEAD)"
             echo "BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           } >> "$GITHUB_ENV"
@@ -91,7 +93,7 @@ jobs:
           platforms: linux/arm64
           push: true
           build-args: |
-            VERSION=${{ env.VERSION }}
+            VERSION=${{ env.APP_VERSION }}
             COMMIT=${{ env.COMMIT }}
             BUILD_DATE=${{ env.BUILD_DATE }}
           tags: |
