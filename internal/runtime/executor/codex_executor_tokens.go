@@ -59,7 +59,11 @@ func (e *CodexExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Auth
 	}
 
 	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslatedForPayload, req, opts, auth))
-	helps.FinalizePayloadDoc(ctx, doc)
+	if errAudio := helps.FinalizeCodexInput(doc, codexUseSIWCForRequest(ctx, auth, opts.Headers), false, func(d *ojson.Doc) {
+		helps.FinalizePayloadDoc(ctx, d)
+	}); errAudio != nil {
+		return cliproxyexecutor.Response{}, errAudio
+	}
 	body := doc.Bytes()
 	enc, err := tokenizerForCodexModel(baseModel)
 	if err != nil {

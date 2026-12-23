@@ -611,6 +611,10 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					}
 					return emitDuplexError(status, errType, "", "", compactionErr.Error(), eventID)
 				}
+				var audioErr *helps.SIWCAudioInputError
+				if errors.As(errPrepare, &audioErr) {
+					return emitDuplexError(audioErr.StatusCode(), "invalid_request_error", "", "input", audioErr.Error(), eventID)
+				}
 				var agentErr *helps.SIWCAgentInputError
 				if errors.As(errPrepare, &agentErr) {
 					return emitDuplexError(agentErr.StatusCode(), "invalid_request_error", "", "input", agentErr.Error(), eventID)
@@ -766,7 +770,8 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					}
 					steerDoc := ojson.NewDoc(steerReq.Payload)
 					helps.StripCodexSessionInstructionMarker(steerDoc, opts.SourceFormat)
-					if codexUseSIWCForRequest(ctx, auth, steerHeaders) {
+					steerSIWC := codexUseSIWCForRequest(ctx, auth, steerHeaders)
+					if steerSIWC {
 						thinking.StripConfigurationUpdatesDoc(steerDoc)
 						if _, _, _, errAgent := helps.PrepareCodexCollaboration(steerDoc, nil, streamCtx, steerHeaders, e.cfg, auth, false, true); errAgent != nil {
 							if !emitDuplexError(http.StatusBadRequest, "invalid_request_error", "", "input", errAgent.Error(), strings.Clone(steerDoc.Get("event_id").String())) {
@@ -776,7 +781,14 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 						}
 					}
 					steerCtx := helps.WithPayloadFinalizer(streamCtx, helps.NewPayloadFinalizer(e.cfg, "codex-websockets", thinking.ParseSuffix(req.Model).ModelName, "codex", "", steerReq.Payload, steerReq, steerOpts, auth))
-					helps.FinalizePayloadDoc(steerCtx, steerDoc)
+					if errAudio := helps.FinalizeCodexInput(steerDoc, steerSIWC, false, func(d *ojson.Doc) {
+						helps.FinalizePayloadDoc(steerCtx, d)
+					}); errAudio != nil {
+						if !emitDuplexError(http.StatusBadRequest, "invalid_request_error", "", "input", errAudio.Error(), strings.Clone(steerDoc.Get("event_id").String())) {
+							return
+						}
+						continue
+					}
 					_ = steerDoc.Set("type", "response.steer")
 					parent := strings.Clone(steerDoc.Get("previous_response_id").String())
 					steerEventID := strings.Clone(steerDoc.Get("event_id").String())

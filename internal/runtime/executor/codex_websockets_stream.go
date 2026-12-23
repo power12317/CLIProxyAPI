@@ -1197,7 +1197,9 @@ func (e *CodexWebsocketsExecutor) prepareCodexWebsocketStream(ctx context.Contex
 	if err = persistent.Apply(ctx, doc, req, opts, false); err != nil {
 		return nil, err
 	}
-	finalizePayload.FinalizeDoc(doc)
+	if errAudio := helps.FinalizeCodexInput(doc, useSIWC, false, finalizePayload.FinalizeDoc); errAudio != nil {
+		return nil, errAudio
+	}
 	collaboration.ConfirmTools(doc)
 	upstreamBody = doc.Bytes()
 	if errFinal := sessionInstructions.ValidateOutbound(upstreamBody, from); errFinal != nil {
