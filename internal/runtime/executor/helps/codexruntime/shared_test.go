@@ -2,11 +2,12 @@ package codexruntime
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"reflect"
-	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codexshared"
@@ -14,7 +15,7 @@ import (
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
-func TestCodexModeOffWaitsForMasterAndRetriesFailedApply(t *testing.T) {
+func TestCodexModeOffTakesOwnershipEvenIfMasterDoesNotReply(t *testing.T) {
 	cfg := &config.Config{AuthDir: t.TempDir(), Codex: config.CodexConfig{Runtime: config.CodexRuntimeConfig{Enabled: true}}}
 	path := CredentialPath(cfg, "original.json")
 	if err := codexshared.Write(path, map[string]any{"type": "codex", "access_token": "worker-access"}); err != nil {
@@ -25,31 +26,113 @@ func TestCodexModeOffWaitsForMasterAndRetriesFailedApply(t *testing.T) {
 	}
 	stale := cfg.CloneForRuntime()
 	var calls atomic.Int32
+	received := make(chan struct{}, 2)
+	release := make(chan struct{})
+	defer close(release)
 	cfg.Codex.Runtime.URL = serveMaster(t, validCaps(), func(conn *websocket.Conn, msg message) {
-		if msg.Method != "cpa/credential/reload" || !Enabled(cfg) {
-			t.Error("CPA regained refresh ownership before master reload completed")
+		if msg.Method != "cpa/credential/reload" {
+			t.Error("unexpected method")
 		}
-		if calls.Add(1) == 1 {
-			_ = conn.WriteJSON(map[string]any{"id": msg.ID, "error": map[string]any{"code": -32000, "message": "stop failed", "data": map[string]any{"httpStatus": 500}}})
-			return
-		}
+		calls.Add(1)
+		received <- struct{}{}
+		<-release
 		_ = conn.WriteJSON(map[string]any{"id": msg.ID, "result": map[string]any{}})
 	})
 	cfg.Codex.Runtime.Enabled = false
-	if err := ApplyConfig(context.Background(), cfg); err == nil || !strings.Contains(err.Error(), "reload Codex master") {
-		t.Fatal("failed reload did not identify the failing step", err)
+	done := make(chan error, 1)
+	go func() { done <- ApplyConfig(t.Context(), cfg) }()
+	select {
+	case <-received:
+	case <-time.After(5 * time.Second):
+		t.Fatal("master was not notified")
 	}
-	if !Enabled(cfg) {
-		t.Fatal("failed handoff resumed CPA refresh")
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("unresponsive master blocked local takeover")
 	}
-	if err := ApplyConfig(context.Background(), cfg); err != nil {
+	disk, err := codexshared.Read(path)
+	state, _ := codexshared.Get(disk)
+	if err != nil || state.Enabled || Enabled(stale) || Enabled(cfg) {
+		t.Fatal("failed to transfer refresh ownership")
+	}
+	if err := ApplyConfig(context.Background(), cfg); err != nil || calls.Load() != 1 {
+		t.Fatal("unchanged applied mode reloaded master", err)
+	}
+}
+
+func TestCodexModeOffSupersedesStalledActivation(t *testing.T) {
+	cfg := &config.Config{AuthDir: t.TempDir()}
+	path := CredentialPath(cfg, "stalled.json")
+	if err := codexshared.Write(path, map[string]any{"type": "codex"}); err != nil {
 		t.Fatal(err)
 	}
-	if calls.Load() != 2 || Enabled(cfg) || Enabled(stale) {
-		t.Fatal("successful retry did not update the live refresh owner")
+	if err := ReconcileState(cfg); err != nil {
+		t.Fatal(err)
 	}
-	if err := ApplyConfig(context.Background(), cfg); err != nil || calls.Load() != 2 {
-		t.Fatal("unchanged applied mode reloaded master", err)
+	waiting := make(chan struct{})
+	defer StopReload(cfg)
+	enable := cfg.CloneForRuntime()
+	enable.Codex.Runtime.Enabled = true
+	enable.Codex.Runtime.URL = serveMaster(t, validCaps(), func(conn *websocket.Conn, _ message) {
+		close(waiting)
+		_, _, _ = conn.ReadMessage()
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- ApplyConfig(ctx, enable) }()
+	select {
+	case <-waiting:
+	case <-ctx.Done():
+		t.Fatal("activation was not requested")
+	}
+	cfg.Codex.Runtime.URL = "ws://127.0.0.1:1"
+	if err := ApplyConfig(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-result:
+		if err != context.Canceled {
+			t.Fatal("stale activation was not cancelled", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("pending activation survived shutdown")
+	}
+	disk, err := codexshared.Read(path)
+	state, _ := codexshared.Get(disk)
+	if err != nil || state.Enabled || Enabled(enable) {
+		t.Fatal("late activation overrode local ownership")
+	}
+}
+
+func TestCodexModeOffDoesNotIgnoreLocalWriteFailure(t *testing.T) {
+	cfg := &config.Config{AuthDir: t.TempDir()}
+	cfg.Codex.Runtime.Enabled = true
+	path := CredentialPath(cfg, "blocked.json")
+	if err := codexshared.Write(path, map[string]any{"type": "codex"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReconcileState(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path + ".lock"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path+".lock", 0700); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Codex.Runtime.Enabled = false
+	if err := ApplyConfig(t.Context(), cfg); err == nil || !Enabled(cfg) {
+		t.Fatal("unsafe takeover without the file lock")
+	}
+	disk, err := codexshared.Read(path)
+	state, _ := codexshared.Get(disk)
+	if err != nil || !state.Enabled {
+		t.Fatal("failed takeover modified the worker flag")
 	}
 }
 

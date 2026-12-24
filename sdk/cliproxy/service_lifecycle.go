@@ -299,6 +299,7 @@ func (s *Service) Shutdown(ctx context.Context) error {
 
 	var shutdownErr error
 	s.shutdownOnce.Do(func() {
+		codexruntime.StopReload(s.currentConfig())
 		s.stopCodexTicketHarvester()
 		if ctx == nil {
 			ctx = context.Background()

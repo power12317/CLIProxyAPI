@@ -308,6 +308,59 @@ func TestBindCodexSIWCTildeAndAttributeOverride(t *testing.T) {
 	}
 }
 
+func TestBindCodexSIWCReconcilesRejectedRenewal(t *testing.T) {
+	for _, mode := range []string{"replaced", "same-grant", "outer-rejected", "disabled", "outer-only"} {
+		t.Run(mode, func(t *testing.T) {
+			m, base, path, _ := setupSIWCBinding(t, "auth.json")
+			if mode == "disabled" {
+				disk := readBindingDisk(t, path)
+				disk["disabled"] = true
+				if err := codex.WriteJSONFileAtomic(path, disk); err != nil {
+					t.Fatal(err)
+				}
+			}
+			m.mu.Lock()
+			current := m.auths[base.ID]
+			current.Metadata["use_siwc"] = true
+			current.RequiresSignIn = true
+			current.RefreshError = &Error{Code: "invalid_grant", HTTPStatus: 400}
+			current.RenewalEventAt = time.Now()
+			current.RenewalWarnedRefreshToken = "warning"
+			if mode != "outer-only" {
+				current.RejectedSIWCRefreshToken = "old-siwc-refresh"
+			}
+			outerRejected := mode == "outer-rejected" || mode == "outer-only"
+			if outerRejected {
+				current.RejectedRefreshToken = "outer-refresh"
+			}
+			m.mu.Unlock()
+			replacement := bindingTokens("new-siwc")
+			if mode == "same-grant" {
+				replacement.RefreshToken = "old-siwc-refresh"
+			}
+			got, err := m.BindCodexSIWC(t.Context(), base.ID, base.RegistrationEpoch, "account", replacement)
+			if err != nil {
+				t.Fatal(err)
+			}
+			live, ok := m.GetByID(base.ID)
+			if !ok || readBindingDisk(t, path)["siwc"].(map[string]any)["refresh_token"] != replacement.RefreshToken {
+				t.Fatal("replacement was not persisted")
+			}
+			for _, a := range []*Auth{got, live} {
+				needSignIn := outerRejected || mode == "same-grant"
+				if a.RequiresSignIn != needSignIn || (a.RefreshError != nil) != needSignIn ||
+					(a.RejectedSIWCRefreshToken != "") != (mode == "same-grant") ||
+					(a.RejectedRefreshToken != "") != outerRejected || a.Disabled != (mode == "disabled") {
+					t.Fatal("renewal flags do not match the grants still rejected")
+				}
+				if !needSignIn && (!a.RenewalEventAt.IsZero() || a.RenewalWarnedRefreshToken != "") {
+					t.Fatal("stale warning survived replacement")
+				}
+			}
+		})
+	}
+}
+
 func TestBindCodexSIWCRecoversUnauthorizedPreservingQuotaAndDisabled(t *testing.T) {
 	for _, mode := range []string{"enabled", "quota", "disabled"} {
 		t.Run(mode, func(t *testing.T) {

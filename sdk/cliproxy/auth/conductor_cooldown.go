@@ -23,6 +23,7 @@ import (
 	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codexshared"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
@@ -243,7 +244,9 @@ func (m *Manager) setConfigSnapshotLocked(cfg *internalconfig.Config) bool {
 		m.homeSessionAliases.clear()
 	}
 	m.runtimeConfig.Store(cfg)
-	if previousCfg == nil || previousCfg.Codex.Runtime.Enabled != cfg.Codex.Runtime.Enabled {
+	takeovers := codexshared.RuntimeTakeovers(cfg.AuthDir)
+	if previousCfg == nil || previousCfg.AuthDir != cfg.AuthDir || previousCfg.Codex.Runtime.Enabled != cfg.Codex.Runtime.Enabled || m.codexTakeovers != takeovers {
+		m.codexTakeovers = takeovers
 		m.mu.RLock()
 		loop := m.refreshLoop
 		if loop != nil {
