@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
@@ -37,13 +38,15 @@ type runtimeOAuthMock struct {
 	status      string
 	failure     string
 	calls       []runtimeOAuthCall
+	stopped     chan struct{}
 }
 
 func newRuntimeOAuthMock(t *testing.T) *runtimeOAuthMock {
 	t.Helper()
 	h, _ := runtimeHandler(t, true, "")
 	mock := &runtimeOAuthMock{
-		h: h, state: uuid.NewString(), loginID: uuid.NewString(), status: "pending",
+		stopped: make(chan struct{}, 1),
+		h:       h, state: uuid.NewString(), loginID: uuid.NewString(), status: "pending",
 		redirectURI: "http://localhost:1455/auth/callback?existing=value",
 	}
 	endpoint, connections := runtimeMaster(t, func(method string, params map[string]any) any {
@@ -69,6 +72,12 @@ func newRuntimeOAuthMock(t *testing.T) *runtimeOAuthMock {
 					t.Error("placeholder lock missing before master acknowledgement", err)
 				}
 				return map[string]any{"oauthHomeCleaned": true}
+			}
+			if !h.codexRuntimeConfig().Codex.Runtime.Enabled {
+				select {
+				case mock.stopped <- struct{}{}:
+				default:
+				}
 			}
 			return map[string]any{}
 		case "cpa/auth/login/start":
@@ -122,6 +131,16 @@ func (mock *runtimeOAuthMock) startedCredential() string {
 	mock.mu.Lock()
 	defer mock.mu.Unlock()
 	return mock.credential
+}
+
+// Finish the asynchronous mode notification before counting OAuth connections.
+func (mock *runtimeOAuthMock) waitForStop(t *testing.T) {
+	t.Helper()
+	select {
+	case <-mock.stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing mode-off notification")
+	}
 }
 
 func (mock *runtimeOAuthMock) setStatus(status string) {
@@ -217,6 +236,7 @@ func TestCodexRuntimeStandardOAuthReusesOriginalCredentialAndClientSystem(t *tes
 	if rec = runtimeCall(t, mock.h.PutCodexRuntime, http.MethodPatch, "/codex-runtime", `{"enabled":false}`); rec.Code != 200 {
 		t.Fatal(rec.Body.String())
 	}
+	mock.waitForStop(t)
 	callsAfterOff := mock.connections.Load()
 	rec = runtimeCall(t, mock.h.GetAuthStatus, http.MethodGet, "/get-auth-status?state="+mock.state, "")
 	if rec.Code != 200 || rec.Body.String() != `{"status":"ok"}` || mock.connections.Load() != callsAfterOff {
@@ -444,6 +464,7 @@ func TestCodexRuntimeStandardOAuthFailsLocallyAfterModeOff(t *testing.T) {
 			if rec.Code != 200 {
 				t.Fatal(rec.Code, rec.Body.String())
 			}
+			mock.waitForStop(t)
 			before := mock.connections.Load()
 			if operation == "callback" {
 				rec = runtimeCall(t, mock.h.PostOAuthCallback, http.MethodPost, "/oauth-callback", runtimeJSON(t, map[string]any{"state": mock.state, "code": "unused"}))

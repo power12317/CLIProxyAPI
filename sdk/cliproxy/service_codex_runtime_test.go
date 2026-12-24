@@ -85,10 +85,10 @@ func TestCodexRuntimeInvalidHotReloadDoesNotCommit(t *testing.T) {
 	}
 }
 
-func TestCodexRuntimeStopReportsMasterFailureBeforeNativeConfig(t *testing.T) {
-	var requests atomic.Int32
+func TestCodexRuntimeStopAppliesLocalConfigWhenMasterUnavailable(t *testing.T) {
+	requests := make(chan struct{}, 2)
 	master := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests.Add(1)
+		requests <- struct{}{}
 		http.Error(w, "master unavailable", http.StatusServiceUnavailable)
 	}))
 	t.Cleanup(master.Close)
@@ -104,14 +104,19 @@ func TestCodexRuntimeStopReportsMasterFailureBeforeNativeConfig(t *testing.T) {
 	}}}
 	clientsUpdated := false
 	service := &Service{cfg: &config.Config{}, updateServerClientsContextFn: func(ctx context.Context, applied *config.Config) bool {
-		clientsUpdated = applied == cfg
+		clientsUpdated = applied.AuthDir == dir && !applied.Codex.Runtime.Enabled
 		return clientsUpdated
 	}}
-	if service.applyConfigUpdateWithAuthSynthesis(context.Background(), cfg, false) {
-		t.Fatal("failed master handoff was reported as applied")
+	if !service.applyConfigUpdateWithAuthSynthesis(context.Background(), cfg, false) || !clientsUpdated {
+		t.Fatal("local config was not applied")
 	}
-	if clientsUpdated || requests.Load() != 1 {
-		t.Fatalf("reload result: clients updated=%t, master calls=%d", clientsUpdated, requests.Load())
+	select {
+	case <-requests:
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing master notification")
+	}
+	if codexshared.RuntimeEnabled(dir, true) {
+		t.Fatal("global refresh owner remained Codex")
 	}
 	metadata, err := codexshared.Read(path)
 	if err != nil {
@@ -183,7 +188,7 @@ func TestCodexRuntimeStartupAppliesFileStateBeforeAuthLoad(t *testing.T) {
 			if err := service.Run(context.Background()); !errors.Is(err, stop) {
 				t.Fatalf("startup did not continue after unavailable master: %v", err)
 			}
-			if !loaded || requests.Load() != 1 {
+			if !loaded || (enabled && requests.Load() != 1) || codexshared.RuntimeEnabled(dir, !enabled) != enabled {
 				t.Fatalf("startup result: auth loaded=%t, master calls=%d", loaded, requests.Load())
 			}
 		})

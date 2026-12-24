@@ -6,8 +6,35 @@ import (
 	"testing"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codexshared"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 )
+
+func TestCodexTakeoverAfterFailedEnableReschedulesUnchangedConfig(t *testing.T) {
+	cfg := &config.Config{AuthDir: t.TempDir()}
+	m := NewManager(nil, nil, nil)
+	m.SetConfig(cfg)
+	a, err := m.Register(t.Context(), &Auth{ID: "due.json", Provider: "codex", Metadata: map[string]any{
+		"use_siwc": true, "siwc": map[string]any{"client_id": "client", "refresh_token": "refresh", "expires_at": "2000-01-01T00:00:00Z"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	loop := newAuthAutoRefreshLoop(m, time.Minute, 1)
+	m.refreshLoop = loop
+	codexshared.SetRuntimeEnabled(cfg.AuthDir, true)
+	loop.rebuild(now)
+	if _, ok := loop.peek(); ok {
+		t.Fatal("queued while master owns refresh")
+	}
+	codexshared.SetRuntimeEnabled(cfg.AuthDir, false)
+	m.SetConfig(cfg)
+	loop.applyDirty(now)
+	if _, ok := loop.peek(); !ok || !m.shouldRefresh(a, now) {
+		t.Fatal("overdue SIWC was not rescheduled")
+	}
+}
 
 func TestCodexGlobalModeBlocksEveryRefreshEntry(t *testing.T) {
 	for _, flag := range []string{"missing", "false", "true", "disabled"} {

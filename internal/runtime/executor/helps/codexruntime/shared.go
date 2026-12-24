@@ -24,8 +24,36 @@ var sharedRequests = struct {
 	sync.Mutex
 	next     uint64
 	requests map[string]map[uint64]context.CancelFunc
-	configs  map[string]config.CodexRuntimeConfig
-}{requests: make(map[string]map[uint64]context.CancelFunc), configs: make(map[string]config.CodexRuntimeConfig)}
+}{requests: make(map[string]map[uint64]context.CancelFunc)}
+
+// Serialize file transitions per shared directory, never across a master RPC.
+type runtimeTransition struct {
+	sync.Mutex
+	applied    *config.CodexRuntimeConfig
+	cancel     context.CancelFunc
+	generation uint64
+}
+
+var transitions sync.Map
+
+func transitionFor(dir string) *runtimeTransition {
+	v, _ := transitions.LoadOrStore(dir, &runtimeTransition{})
+	return v.(*runtimeTransition)
+}
+
+// StopReload releases a pending notification on service shutdown.
+func StopReload(cfg *config.Config) {
+	if cfg == nil || cfg.AuthDir == "" {
+		return
+	}
+	state := transitionFor(cfg.AuthDir)
+	state.Lock()
+	defer state.Unlock()
+	if state.cancel != nil {
+		state.cancel()
+		state.cancel = nil
+	}
+}
 
 func Enabled(cfg *config.Config) bool {
 	if cfg == nil {
@@ -182,39 +210,28 @@ func ReleaseBody(body io.ReadCloser, release func()) io.ReadCloser {
 
 // ReconcileState updates effective file flags only when selection changes.
 func ReconcileState(cfg *config.Config) error {
-	_, err := reconcileState(cfg)
-	if err == nil {
-		commitRuntimeState(cfg)
-	}
-	return err
+	return applyRuntimeState(nil, cfg)
 }
 
-func commitRuntimeState(cfg *config.Config) {
-	if cfg == nil || cfg.AuthDir == "" {
-		return
-	}
+func (s *runtimeTransition) commit(cfg *config.Config) {
 	current := cfg.Codex.Runtime
 	current.CredentialModes = maps.Clone(current.CredentialModes)
-	sharedRequests.Lock()
-	sharedRequests.configs[cfg.AuthDir] = current
-	sharedRequests.Unlock()
+	s.applied = &current
 	codexshared.SetRuntimeEnabled(cfg.AuthDir, current.Enabled)
 }
 
-func reconcileState(cfg *config.Config, credentialIDs ...string) (bool, error) {
-	if cfg == nil || cfg.AuthDir == "" {
-		return false, nil
+func (s *runtimeTransition) reconcile(cfg *config.Config, credentialIDs ...string) (bool, error) {
+	previous, known := s.applied, s.applied != nil
+	if !known {
+		previous = &config.CodexRuntimeConfig{}
 	}
-	sharedRequests.Lock()
-	previous, known := sharedRequests.configs[cfg.AuthDir]
 	current := cfg.Codex.Runtime
 	globalChanged := !known || previous.Enabled != current.Enabled
 	modeChanged := globalChanged || previous.Endpoint() != current.Endpoint() || !maps.Equal(previous.CredentialModes, current.CredentialModes)
-	sharedRequests.Unlock()
 	if current.Enabled {
 		codexshared.SetRuntimeEnabled(cfg.AuthDir, true)
 	} else if known && previous.Enabled {
-		// Keep CPA refresh stopped until master reload has stopped its workers.
+		// Keep CPA refresh stopped until every worker flag has been cleared under lock.
 		codexshared.SetRuntimeEnabled(cfg.AuthDir, true)
 	}
 	credentials, err := ListCredentials(cfg)
@@ -232,7 +249,7 @@ func reconcileState(cfg *config.Config, credentialIDs ...string) (bool, error) {
 		prior, wasExplicit := previous.CredentialModes[credential.ID]
 		selectionChanged := globalChanged || prior != selected || wasExplicit != explicit || slices.Contains(credentialIDs, credential.ID)
 		// Unrelated reloads and token changes do not override a direct file toggle.
-		if !selectionChanged && exists {
+		if !selectionChanged && exists && (current.Enabled || !state.Enabled) {
 			continue
 		}
 		if !explicit {
@@ -265,25 +282,72 @@ func reconcileState(cfg *config.Config, credentialIDs ...string) (bool, error) {
 	return changed || modeChanged && (current.Enabled || known && previous.Enabled) || Enabled(cfg) != current.Enabled, nil
 }
 
-// ApplyConfig immediately asks the master to apply a changed selection.
+// ApplyConfig requires the master for activation only. On shutdown, the locked
+// file flags fence worker rotations even when the master is unreachable.
 func ApplyConfig(ctx context.Context, cfg *config.Config, credentialIDs ...string) error {
-	changed, err := reconcileState(cfg, credentialIDs...)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return applyRuntimeState(ctx, cfg, credentialIDs...)
+}
+
+func applyRuntimeState(ctx context.Context, cfg *config.Config, credentialIDs ...string) error {
+	if cfg == nil || cfg.AuthDir == "" {
+		return nil
+	}
+	s := transitionFor(cfg.AuthDir)
+	s.Lock()
+	defer s.Unlock()
+	changed, err := s.reconcile(cfg, credentialIDs...)
 	if err != nil {
 		return err
 	}
-	if changed {
-		if err := ReloadCredentials(ctx, cfg); err != nil {
+	if !changed && ctx != nil {
+		s.commit(cfg)
+		return nil
+	}
+	s.generation++
+	if s.cancel != nil {
+		s.cancel()
+		s.cancel = nil
+	}
+	if ctx == nil {
+		s.commit(cfg)
+		return nil
+	}
+	if cfg.Codex.Runtime.Enabled {
+		generation := s.generation
+		callCtx, cancel := context.WithCancel(ctx)
+		s.cancel = cancel
+		s.Unlock()
+		err = ReloadCredentials(callCtx, cfg)
+		cancel()
+		s.Lock()
+		if generation != s.generation {
+			return context.Canceled
+		}
+		s.cancel = nil
+		if err != nil {
 			return fmt.Errorf("reload Codex master: %w", err)
 		}
 	}
-	commitRuntimeState(cfg)
-	if changed {
-		owner := "cpa"
-		if cfg.Codex.Runtime.Enabled {
-			owner = "codex"
-		}
-		log.WithFields(log.Fields{"enabled": cfg.Codex.Runtime.Enabled, "refresh_owner": owner, "operation": "codex_mode_apply"}).Info("applied Codex runtime mode")
+	s.commit(cfg)
+	owner := "codex"
+	if !cfg.Codex.Runtime.Enabled {
+		owner = "cpa"
+		// A dead or stalled master must not block the manager's refresh reschedule.
+		notify, cancel := context.WithCancel(context.Background())
+		s.cancel = cancel
+		snapshot := &config.Config{AuthDir: cfg.AuthDir}
+		snapshot.Codex.Runtime.URL = cfg.Codex.Runtime.Endpoint()
+		go func() {
+			defer cancel()
+			if err := ReloadCredentials(notify, snapshot); err != nil && notify.Err() == nil {
+				log.WithError(err).Warn("Codex master notification failed after local credential takeover")
+			}
+		}()
 	}
+	log.WithFields(log.Fields{"enabled": cfg.Codex.Runtime.Enabled, "refresh_owner": owner, "operation": "codex_mode_apply"}).Info("applied Codex runtime mode")
 	return nil
 }
 

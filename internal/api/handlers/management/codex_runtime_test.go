@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
@@ -185,11 +186,13 @@ func TestCodexRuntimeOffRemainsLocalAndHidesTopology(t *testing.T) {
 
 func TestCodexRuntimePreferencesSurviveGlobalToggleAndReloadCPA(t *testing.T) {
 	var reloads atomic.Int32
+	reloaded := make(chan struct{}, 3)
 	endpoint, _ := runtimeMaster(t, func(method string, _ map[string]any) any {
 		if method != "cpa/credential/reload" {
 			t.Errorf("unexpected RPC %s", method)
 		}
 		reloads.Add(1)
+		reloaded <- struct{}{}
 		return bridge.Capabilities{BusinessNotification: "cpa/inference/event", CompletionSemantics: "native-terminal", DiagnosticsCompleted: true, ResponsesWebsocket: true, RawBody: true, ExecutionMode: "inference-only"}
 	})
 	h, path := runtimeHandler(t, false, endpoint)
@@ -216,6 +219,11 @@ func TestCodexRuntimePreferencesSurviveGlobalToggleAndReloadCPA(t *testing.T) {
 			t.Fatal(rec.Code, rec.Body.String())
 		}
 		assertRuntimeEnabled(t, path, enabled)
+		select {
+		case <-reloaded:
+		case <-time.After(5 * time.Second):
+			t.Fatal("missing reload after global toggle")
+		}
 		assertRuntimeEnabled(t, other, false)
 		rows := ojson.Get(rec.Body.String(), "credentials").Array()
 		for _, row := range rows {
@@ -238,7 +246,11 @@ func TestCodexRuntimePreferencesSurviveGlobalToggleAndReloadCPA(t *testing.T) {
 }
 
 func TestCodexRuntimeRetainsFileOptOutWhenDisablingGlobalMode(t *testing.T) {
-	endpoint, _ := runtimeMaster(t, func(string, map[string]any) any { return map[string]any{} })
+	reloaded := make(chan struct{}, 2)
+	endpoint, _ := runtimeMaster(t, func(string, map[string]any) any {
+		reloaded <- struct{}{}
+		return map[string]any{}
+	})
 	h, path := runtimeHandler(t, true, endpoint)
 	h.cfg.Codex.Runtime.CredentialModes = map[string]bool{"existing-account.json": true}
 	writeRuntimeCredential(t, path, true, nil)
@@ -253,6 +265,11 @@ func TestCodexRuntimeRetainsFileOptOutWhenDisablingGlobalMode(t *testing.T) {
 			t.Fatal(rec.Code, rec.Body.String())
 		}
 		assertRuntimeEnabled(t, path, false)
+		select {
+		case <-reloaded:
+		case <-time.After(5 * time.Second):
+			t.Fatal("global toggle did not notify master")
+		}
 	}
 	if selected, exists := h.codexRuntimeConfig().Codex.Runtime.CredentialModes["existing-account.json"]; !exists || selected {
 		t.Fatal("file opt-out not preserved in configuration")
@@ -297,7 +314,7 @@ func TestCodexRuntimeOffStillReloadsCPAWhenMasterUnavailable(t *testing.T) {
 		}
 	})
 	rec := runtimeCall(t, h.PutCodexRuntime, "PATCH", "/", `{"enabled":false}`)
-	if rec.Code != 503 || !called || h.codexRuntimeConfig().Codex.Runtime.Enabled {
+	if rec.Code != 200 || !called || h.codexRuntimeConfig().Codex.Runtime.Enabled || bridge.Enabled(h.codexRuntimeConfig()) {
 		t.Fatal("master error prevented local CPA takeover", rec.Code, rec.Body.String())
 	}
 	assertRuntimeEnabled(t, path, false)

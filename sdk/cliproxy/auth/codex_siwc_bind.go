@@ -149,6 +149,12 @@ func (m *Manager) bindCodexGrant(ctx context.Context, id string, expectedEpoch u
 			updated.Status = StatusActive
 		}
 		now := time.Now()
+		// A new SIWC grant can retire a rejected refresh token even while
+		// disabled. Preserve any outstanding rejection on the outer grant.
+		if profile == "siwc" && current.RejectedSIWCRefreshToken != "" &&
+			current.RejectedSIWCRefreshToken != authSIWCTokenField(updated, "refresh_token") {
+			applyPreservedRenewalState(current, updated, updateModeReplace, now)
+		}
 		if !updated.Disabled && profile == "siwc" {
 			applyPreservedRejectedTokens(current, updated, false)
 			if updated.RejectedAccessToken == "" || authAccessToken(updated) != updated.RejectedAccessToken {
