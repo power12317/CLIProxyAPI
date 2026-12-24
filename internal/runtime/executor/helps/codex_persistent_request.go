@@ -1,6 +1,7 @@
 package helps
 
 import (
+	"context"
 	"strconv"
 	"strings"
 	"time"
@@ -34,17 +35,23 @@ func ApplyCodexRequestThinkingDoc(doc *ojson.Doc, req cliproxyexecutor.Request, 
 // while reusing a caller-supplied input items slice to avoid re-materializing
 // doc's input array.
 func ApplyCodexRequestThinkingDocWithItems(doc *ojson.Doc, inputItems []ojson.Result, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, to sdktranslator.Format, codexBackend, updatesChanged bool) (*CodexPersistentTurn, []ojson.Result, error) {
-	return applyCodexThinkingDoc(doc, inputItems, req, opts, to, codexBackend, updatesChanged, false)
+	return ApplyCodexRequestThinkingDocWithItemsContext(context.Background(), doc, inputItems, req, opts, to, codexBackend, updatesChanged)
+}
+
+// ApplyCodexRequestThinkingDocWithItemsContext behaves like
+// ApplyCodexRequestThinkingDocWithItems while tagging thinking logs with ctx.
+func ApplyCodexRequestThinkingDocWithItemsContext(ctx context.Context, doc *ojson.Doc, inputItems []ojson.Result, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, to sdktranslator.Format, codexBackend, updatesChanged bool) (*CodexPersistentTurn, []ojson.Result, error) {
+	return applyCodexThinkingDoc(ctx, doc, inputItems, req, opts, to, codexBackend, updatesChanged, false)
 }
 
 // ApplyCodexRuntimeThinkingDoc translates SDK Persistent settings for the OAuth
 // worker while preserving the runtime's native effort handling for other requests.
-func ApplyCodexRuntimeThinkingDoc(doc *ojson.Doc, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, to sdktranslator.Format, updatesChanged bool) (*CodexPersistentTurn, error) {
-	turn, _, err := applyCodexThinkingDoc(doc, nil, req, opts, to, true, updatesChanged, true)
+func ApplyCodexRuntimeThinkingDoc(ctx context.Context, doc *ojson.Doc, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, to sdktranslator.Format, updatesChanged bool) (*CodexPersistentTurn, error) {
+	turn, _, err := applyCodexThinkingDoc(ctx, doc, nil, req, opts, to, true, updatesChanged, true)
 	return turn, err
 }
 
-func applyCodexThinkingDoc(doc *ojson.Doc, inputItems []ojson.Result, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, to sdktranslator.Format, codexBackend, updatesChanged, runtime bool) (*CodexPersistentTurn, []ojson.Result, error) {
+func applyCodexThinkingDoc(ctx context.Context, doc *ojson.Doc, inputItems []ojson.Result, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, to sdktranslator.Format, codexBackend, updatesChanged, runtime bool) (*CodexPersistentTurn, []ojson.Result, error) {
 	var turn *CodexPersistentTurn
 	if codexBackend && opts.SourceFormat == sdktranslator.FormatOpenAIResponse {
 		sdk, updatedItems, errSDK := translateSDKPersistentDocWithItems(doc, inputItems)
@@ -73,11 +80,11 @@ func applyCodexThinkingDoc(doc *ojson.Doc, inputItems []ojson.Result, req clipro
 		}
 	}
 	if runtime {
-		err := ApplyRuntimeRequestThinkingDoc(doc, req, opts, opts.SourceFormat.String(), to.String(), "codex", updatesChanged)
+		err := ApplyRuntimeRequestThinkingDoc(ctx, doc, req, opts, opts.SourceFormat.String(), to.String(), "codex", updatesChanged)
 		return turn, nil, err
 	}
 	var errThink error
-	inputItems, errThink = ApplyRequestThinkingDocWithInputItems(doc, inputItems, req, opts, opts.SourceFormat.String(), to.String(), "codex", updatesChanged)
+	inputItems, errThink = ApplyRequestThinkingDocWithInputItemsContext(ctx, doc, inputItems, req, opts, opts.SourceFormat.String(), to.String(), "codex", updatesChanged)
 	if errThink != nil {
 		return nil, inputItems, errThink
 	}

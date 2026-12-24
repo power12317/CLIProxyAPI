@@ -87,7 +87,7 @@ func (e *BasispointsExecutor) open(ctx context.Context, auth *coreauth.Auth, req
 		body = translated.Bytes()
 	}
 	var err error
-	body, err = thinking.ApplyThinkingPassthrough(body, req.Payload, req.Model, from.String(), "basispoints")
+	body, err = thinking.ApplyThinkingPassthroughContext(ctx, body, req.Payload, req.Model, from.String(), "basispoints")
 	if err != nil {
 		return nil, nil, nil, err
 	}
