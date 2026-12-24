@@ -108,9 +108,9 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	var persistent *helps.CodexPersistentTurn
 	if e.runtime != nil {
 		inputItems = nil
-		persistent, err = helps.ApplyCodexRuntimeThinkingDoc(doc, req, opts, to, updatesChanged)
+		persistent, err = helps.ApplyCodexRuntimeThinkingDoc(ctx, doc, req, opts, to, updatesChanged)
 	} else {
-		persistent, inputItems, err = helps.ApplyCodexRequestThinkingDocWithItems(doc, inputItems, req, opts, to, codexTargetsChatGPTBackend(ctx, auth, baseURL, opts.Headers), updatesChanged)
+		persistent, inputItems, err = helps.ApplyCodexRequestThinkingDocWithItemsContext(ctx, doc, inputItems, req, opts, to, codexTargetsChatGPTBackend(ctx, auth, baseURL, opts.Headers), updatesChanged)
 	}
 	if err != nil {
 		return nil, err

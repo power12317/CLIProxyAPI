@@ -244,9 +244,9 @@ func (e *CodexExecutor) executeTurn(ctx context.Context, auth *cliproxyauth.Auth
 	var persistent *helps.CodexPersistentTurn
 	if e.runtime != nil {
 		inputItems = nil
-		persistent, err = helps.ApplyCodexRuntimeThinkingDoc(doc, req, opts, to, updatesChanged)
+		persistent, err = helps.ApplyCodexRuntimeThinkingDoc(ctx, doc, req, opts, to, updatesChanged)
 	} else {
-		persistent, inputItems, err = helps.ApplyCodexRequestThinkingDocWithItems(doc, inputItems, req, opts, to, codexTargetsChatGPTBackend(ctx, auth, baseURL, opts.Headers), updatesChanged)
+		persistent, inputItems, err = helps.ApplyCodexRequestThinkingDocWithItemsContext(ctx, doc, inputItems, req, opts, to, codexTargetsChatGPTBackend(ctx, auth, baseURL, opts.Headers), updatesChanged)
 	}
 	if err != nil {
 		return resp, err
@@ -749,9 +749,9 @@ func (e *CodexExecutor) executeCompact(ctx context.Context, auth *cliproxyauth.A
 	}
 	if e.runtime != nil {
 		inputItems = nil
-		_, err = helps.ApplyCodexRuntimeThinkingDoc(doc, req, opts, to, updatesChanged)
+		_, err = helps.ApplyCodexRuntimeThinkingDoc(ctx, doc, req, opts, to, updatesChanged)
 	} else {
-		_, inputItems, err = helps.ApplyCodexRequestThinkingDocWithItems(doc, inputItems, req, opts, to, codexTargetsChatGPTBackend(ctx, auth, baseURL, opts.Headers), updatesChanged)
+		_, inputItems, err = helps.ApplyCodexRequestThinkingDocWithItemsContext(ctx, doc, inputItems, req, opts, to, codexTargetsChatGPTBackend(ctx, auth, baseURL, opts.Headers), updatesChanged)
 	}
 	if err != nil {
 		return resp, err

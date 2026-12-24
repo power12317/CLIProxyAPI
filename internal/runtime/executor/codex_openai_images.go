@@ -818,7 +818,7 @@ func (e *CodexExecutor) prepareCodexOpenAIImageDoc(ctx context.Context, auth *cl
 	if mainModel == "" {
 		mainModel = codexOpenAIImagesMainModel
 	}
-	if err := helps.ApplyThinkingWithSourcePayloadDoc(doc, body, body, mainModel, codexOpenAIImageSourceFormat, "codex", e.Identifier()); err != nil {
+	if err := helps.ApplyThinkingWithSourcePayloadDocContext(ctx, doc, body, body, mainModel, codexOpenAIImageSourceFormat, "codex", e.Identifier()); err != nil {
 		return nil, err
 	}
 	if e.runtime != nil {
