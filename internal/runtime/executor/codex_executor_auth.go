@@ -66,11 +66,10 @@ func ensureCodexSIWCCredentialsForRequest(ctx context.Context, auth *cliproxyaut
 	if !codexUseSIWC(auth) {
 		return nil
 	}
+	// Only direct image execution may use the image partition. A stale or
+	// mismatched image marker must never authorize a Responses request.
 	if !codexUseSIWCForRequest(ctx, auth, clientHeaders...) {
-		if strings.TrimSpace(apiKey) == "" {
-			return statusErr{code: 401, msg: "codex executor: original OAuth access_token is required for this request"}
-		}
-		return nil
+		return statusErr{code: http.StatusBadRequest, msg: "codex executor: SIWC image credentials cannot be used for this request", requestScoped: true, requestStop: true}
 	}
 	if strings.TrimSpace(apiKey) == "" {
 		return statusErr{code: 401, msg: "codex executor: use_siwc is enabled but siwc access_token is missing"}

@@ -3,7 +3,6 @@ package test
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -68,8 +67,10 @@ func TestCodexSIWCRecoveryPreservesRequestPartition(t *testing.T) {
 						w.WriteHeader(http.StatusUnauthorized)
 						return
 					}
-					w.Header().Set("Content-Type", "text/event-stream")
-					_, _ = fmt.Fprint(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"recovery-response\",\"status\":\"completed\",\"model\":\"gpt-5.4\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n")
+					if req.URL.Path != "/images/generations" {
+						t.Errorf("unexpected outer OAuth destination: %s", req.URL.Path)
+					}
+					_, _ = io.WriteString(w, `{"data":[{"b64_json":"YQ=="}]}`)
 				}
 			}))
 			t.Cleanup(server.Close)
@@ -88,7 +89,7 @@ func TestCodexSIWCRecoveryPreservesRequestPartition(t *testing.T) {
 			manager.SetRetryConfig(0, 0, 0)
 			manager.RegisterExecutor(runtimeexecutor.NewCodexExecutor(cfg))
 			authID := t.Name()
-			registry.GetGlobalRegistry().RegisterClient(authID, "codex", []*registry.ModelInfo{{ID: model}})
+			registry.GetGlobalRegistry().RegisterClient(authID, "codex", []*registry.ModelInfo{{ID: model}, {ID: "gpt-image-2"}})
 			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authID) })
 			now := time.Now()
 			siwc := map[string]any{"refresh_token": authID + "-siwc", "client_id": "issued-client"}
@@ -134,8 +135,16 @@ func TestCodexSIWCRecoveryPreservesRequestPartition(t *testing.T) {
 			}
 			assertSIWCBlocked()
 			assertSIWCBlocked(http.Header{"User-Agent": {"codex_cli_rs/1.0.0"}})
-			_, errOuter := manager.Execute(coreauth.WithCodexImageRequest(context.Background()), []string{"codex"}, request, cliproxyexecutor.Options{
+			_, errMarked := manager.Execute(coreauth.WithCodexImageRequest(context.Background()), []string{"codex"}, request, cliproxyexecutor.Options{
 				SourceFormat: sdktranslator.FormatOpenAIResponse,
+			})
+			if errMarked == nil || inferenceCalls.Load() != 0 {
+				t.Fatal("an image context authorized a Responses request")
+			}
+			image := cliproxyexecutor.Request{Model: "gpt-image-2", Payload: []byte(`{"model":"gpt-image-2","prompt":"hello"}`)}
+			_, errOuter := manager.Execute(context.Background(), []string{"codex"}, image, cliproxyexecutor.Options{
+				SourceFormat: sdktranslator.FromString("openai-image"),
+				Metadata:     map[string]any{cliproxyexecutor.RequestPathMetadataKey: "/v1/images/generations"},
 				Headers:      http.Header{"User-Agent": {"codex_cli_rs/1.0.0"}},
 			})
 			if (errOuter == nil) != tc.outerAllowed {

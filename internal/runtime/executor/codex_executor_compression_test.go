@@ -446,6 +446,13 @@ func TestCodexExecutor_CompressedImageResponsesDecoded(t *testing.T) {
 					}
 					wire := codexCompressedResponse(t, encoding, plain)
 					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						wantPath := "/responses"
+						if direct {
+							wantPath = "/images/generations"
+						}
+						if r.URL.Path != wantPath || r.Header.Get("Authorization") != "Bearer test-oauth" {
+							t.Errorf("unexpected image route or credential for %s", r.URL.Path)
+						}
 						if got := r.Header.Get("Accept-Encoding"); got != "gzip, deflate, br, zstd" {
 							t.Errorf("image Accept-Encoding=%q", got)
 						}
@@ -456,9 +463,11 @@ func TestCodexExecutor_CompressedImageResponsesDecoded(t *testing.T) {
 						}
 					}))
 					defer server.Close()
-					auth := codexTestAuth(server.URL)
-					if !direct {
-						auth.Metadata = map[string]any{"access_token": "outer-test", "use_siwc": true, "siwc": map[string]any{"access_token": "siwc-test"}}
+					auth := codexCompressionAuth()
+					auth.Attributes = map[string]string{"base_url": server.URL}
+					if direct {
+						auth.Metadata["use_siwc"] = true
+						auth.Metadata["siwc"] = map[string]any{"access_token": "siwc-test"}
 					}
 					req := cliproxyexecutor.Request{Model: "gpt-image-1.5", Payload: []byte(`{"model":"gpt-image-1.5","prompt":"a cat"}`)}
 					if !direct {
