@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/MoeForge/moego/json"
@@ -656,5 +657,63 @@ func TestCodexDirectOpenAIImageStreamAccountsLargeCompletedEvents(t *testing.T) 
 				t.Fatalf("image completion usage missing: %+v", record.Detail)
 			}
 		})
+	}
+}
+
+func TestCodexSIWCImageEndpointBoundary(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		for _, path := range []string{codexImagesGenerationsPath, codexImagesEditsPath} {
+			for _, tc := range []struct {
+				name     string
+				model    string
+				redirect string
+			}{
+				{"indirect", "custom-picture", ""},
+				{"redirect-responses", "gpt-image-2", "/responses"},
+				{"redirect-chat", "gpt-image-2.6-flare", "/chat/completions"},
+			} {
+				t.Run(fmt.Sprintf("%s/%s/stream=%v", strings.TrimPrefix(path, "/v1/images/"), tc.name, stream), func(t *testing.T) {
+					var hits atomic.Int32
+					upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						hits.Add(1)
+						if r.URL.Path != strings.TrimPrefix(path, "/v1") || r.Header.Get("Authorization") != "Bearer outer" {
+							t.Errorf("unexpected image request at %s", r.URL.Path)
+							w.WriteHeader(http.StatusBadRequest)
+							return
+						}
+						http.Redirect(w, r, tc.redirect, http.StatusTemporaryRedirect)
+					}))
+					defer upstream.Close()
+					auth := &cliproxyauth.Auth{
+						Provider:   "codex",
+						Attributes: map[string]string{"base_url": upstream.URL},
+						Metadata: map[string]any{
+							"use_siwc":     true,
+							"access_token": "outer",
+							"siwc":         map[string]any{"access_token": "nested"},
+						},
+					}
+					req := cliproxyexecutor.Request{Model: tc.model, Payload: []byte(fmt.Sprintf(`{"model":%q,"prompt":"edit","images":[{"image_url":"https://example.invalid/image.png"}]}`, tc.model))}
+					opts := codexOpenAIImageTestOptions(path, stream)
+					exec := NewCodexExecutor(&config.Config{})
+					var err error
+					if stream {
+						_, err = exec.ExecuteStream(t.Context(), auth, req, opts)
+					} else {
+						_, err = exec.Execute(t.Context(), auth, req, opts)
+					}
+					if err == nil {
+						t.Fatal("expected a local rejection or an unfollowed redirect")
+					}
+					if tc.redirect == "" {
+						if !cliproxyauth.IsRequestStopError(err) || hits.Load() != 0 {
+							t.Fatalf("indirect route: calls=%d, error=%v", hits.Load(), err)
+						}
+					} else if hits.Load() != 1 {
+						t.Fatalf("redirect: calls=%d, want 1", hits.Load())
+					}
+				})
+			}
+		}
 	}
 }

@@ -95,14 +95,14 @@ func (e *CodexExecutor) executeOpenAIImage(ctx context.Context, auth *cliproxyau
 	if mode, ok := helps.ResolveCodexCredentialDisableImageGenerationMode(e.cfg, auth); ok && mode == config.DisableImageGenerationAll {
 		return resp, newCodexImageGenerationDisabledError()
 	}
-	ctx = cliproxyauth.WithCodexImageRequest(ctx)
+	endpoint, errRoute := codexDirectOpenAIImageEndpoint(auth, req, opts)
+	if errRoute != nil {
+		return resp, errRoute
+	}
+	if endpoint != "" {
+		return e.executeDirectOpenAIImage(ctx, auth, req, opts, endpoint)
+	}
 	apiKey, baseURL := codexCredsForRequest(ctx, auth)
-	if errSIWC := ensureCodexSIWCCredentialsForRequest(ctx, auth, apiKey); errSIWC != nil {
-		return resp, errSIWC
-	}
-	if directEndpoint := codexDirectOpenAIImageEndpoint(req, opts); directEndpoint != "" {
-		return e.executeDirectOpenAIImage(ctx, auth, req, opts, directEndpoint)
-	}
 
 	prepared, errPrepare := codexPrepareOpenAIImageRequest(req, opts, e.runtime != nil)
 	if errPrepare != nil {
@@ -212,14 +212,14 @@ func (e *CodexExecutor) executeOpenAIImageStream(ctx context.Context, auth *clip
 	if mode, ok := helps.ResolveCodexCredentialDisableImageGenerationMode(e.cfg, auth); ok && mode == config.DisableImageGenerationAll {
 		return nil, newCodexImageGenerationDisabledError()
 	}
-	ctx = cliproxyauth.WithCodexImageRequest(ctx)
+	endpoint, errRoute := codexDirectOpenAIImageEndpoint(auth, req, opts)
+	if errRoute != nil {
+		return nil, errRoute
+	}
+	if endpoint != "" {
+		return e.executeDirectOpenAIImageStream(ctx, auth, req, opts, endpoint)
+	}
 	apiKey, baseURL := codexCredsForRequest(ctx, auth)
-	if errSIWC := ensureCodexSIWCCredentialsForRequest(ctx, auth, apiKey); errSIWC != nil {
-		return nil, errSIWC
-	}
-	if directEndpoint := codexDirectOpenAIImageEndpoint(req, opts); directEndpoint != "" {
-		return e.executeDirectOpenAIImageStream(ctx, auth, req, opts, directEndpoint)
-	}
 
 	prepared, errPrepare := codexPrepareOpenAIImageRequest(req, opts, e.runtime != nil)
 	if errPrepare != nil {
@@ -415,8 +415,7 @@ func (e *CodexExecutor) executeDirectOpenAIImage(ctx context.Context, auth *clip
 	}
 	recordCodexOpenAIImageRequest(ctx, e.cfg, e.Identifier(), auth, url, httpReq.Header.Clone(), body)
 
-	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
-	httpClient = reporter.TrackHTTPClient(httpClient)
+	httpClient := reporter.TrackHTTPClient(e.directImageHTTPClient(ctx, auth))
 	httpResp, errDo := doCodexRequest(httpClient, httpReq, body, prepareHeaders, nil)
 	if errDo != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
@@ -491,8 +490,7 @@ func (e *CodexExecutor) executeDirectOpenAIImageStream(ctx context.Context, auth
 	}
 	recordCodexOpenAIImageRequest(ctx, e.cfg, e.Identifier(), auth, url, httpReq.Header.Clone(), body)
 
-	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
-	httpClient = reporter.TrackHTTPClient(httpClient)
+	httpClient := reporter.TrackHTTPClient(e.directImageHTTPClient(ctx, auth))
 	httpResp, errDo := doCodexRequest(httpClient, httpReq, body, prepareHeaders, nil)
 	if errDo != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
@@ -561,18 +559,37 @@ func (e *CodexExecutor) executeDirectOpenAIImageStream(ctx context.Context, auth
 	return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}, nil
 }
 
-func codexDirectOpenAIImageEndpoint(req cliproxyexecutor.Request, opts cliproxyexecutor.Options) string {
-	if codexDirectOpenAIImageRouteModel(req, opts) == "" {
-		return ""
+func (e *CodexExecutor) directImageHTTPClient(ctx context.Context, auth *cliproxyauth.Auth) *http.Client {
+	client := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
+	if cliproxyauth.IsCodexUseSIWC(auth) {
+		// A redirect could replay the outer bearer and image body on a non-image route.
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	}
-	path := helps.PayloadRequestPath(opts)
-	if strings.HasSuffix(strings.TrimSpace(path), codexImagesGenerationsPath) {
-		return codexDirectImagesGenerations
+	return client
+}
+
+// Restrict the SIWC exception to the two direct Images endpoints.
+// An image alias without a direct route would otherwise use hosted Responses.
+func codexDirectOpenAIImageEndpoint(auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (string, error) {
+	var endpoint string
+	if codexDirectOpenAIImageRouteModel(req, opts) != "" {
+		path := helps.PayloadRequestPath(opts)
+		switch {
+		case strings.HasSuffix(path, codexImagesGenerationsPath):
+			endpoint = codexDirectImagesGenerations
+		case strings.HasSuffix(path, codexImagesEditsPath):
+			endpoint = codexDirectImagesEdit
+		}
 	}
-	if strings.HasSuffix(strings.TrimSpace(path), codexImagesEditsPath) {
-		return codexDirectImagesEdit
+	if cliproxyauth.IsCodexUseSIWC(auth) {
+		if endpoint == "" || !isCodexOpenAIImageRequest(opts) {
+			return "", statusErr{code: http.StatusBadRequest, msg: "codex executor: SIWC requires a direct image generation or edit route", requestScoped: true, requestStop: true}
+		}
+		if helps.CodexOAuthAccessToken(auth) == "" {
+			return "", statusErr{code: http.StatusUnauthorized, msg: "codex executor: original OAuth access_token is required for this request"}
+		}
 	}
-	return ""
+	return endpoint, nil
 }
 
 func (e *CodexExecutor) prepareDirectOpenAIImageBody(auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, stream bool) ([]byte, string, string, error) {
