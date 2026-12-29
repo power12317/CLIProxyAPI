@@ -19,7 +19,8 @@ import (
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
-const siwcAgentRequest = `{"model":"gpt-6.3-astra","input":[{"type":"agent_message","author":"/root","recipient":"/root/a","content":[{"type":"input_text","text":"task-body"}]},{"type":"additional_tools","tools":[{"type":"namespace","name":"collaboration","tools":[{"type":"function","name":"spawn_agent","parameters":{"type":"object","properties":{"message":{"type":"string","encrypted":true}}}}]}]}]}`
+const siwcProtectedItem = `{"type":"agent_message","author":"/root","recipient":"/root/worker","content":[{"type":"input_text","text":"NEW_TASK"},{"type":"encrypted_content","encrypted_content":"sealed-task"}]}`
+const siwcAgentRequest = `{"model":"gpt-6.3-astra","input":[{"type":"agent_message","author":"/root","recipient":"/root/a","content":[{"type":"input_text","text":"task-body"}]},` + siwcProtectedItem + `,{"type":"additional_tools","tools":[{"type":"namespace","name":"collaboration","tools":[{"type":"function","name":"spawn_agent","parameters":{"type":"object","properties":{"message":{"type":"string","encrypted":true}}}}]}]}]}`
 const siwcAgentResponse = `{"id":"resp_1","object":"response","status":"completed","output":[{"type":"function_call","name":"spawn_agent","namespace":"collaboration-optimize","arguments":"{}","call_id":"reply"}]}`
 
 func TestSIWCAgentTransport(t *testing.T) {
@@ -100,13 +101,13 @@ func TestSIWCAgentTransport(t *testing.T) {
 					}
 					result = r.Payload
 				}
-				if strings.Contains(string(result), "collaboration-optimize") || !strings.Contains(string(result), `"encrypted_function_args":[]`) || !strings.Contains(string(result), `"namespace":"collaboration"`) {
-					t.Fatalf("missing plaintext tool: %s", result)
+				if strings.Contains(string(result), "collaboration-optimize") || strings.Contains(string(result), `"encrypted_function_args"`) || !strings.Contains(string(result), `"namespace":"collaboration"`) {
+					t.Fatalf("wrong protected tool: %s", result)
 				}
 				return <-captured
 			}
 			body := run(siwcAgentRequest)
-			if ojson.GetBytes(body, "input.0.role").String() != "user" || ojson.GetBytes(body, "input.0.content.0.text").String() != "override-task-body" || ojson.GetBytes(body, "input.1.tools.0.name").String() != "collaboration-optimize" || ojson.GetBytes(body, "input.1.tools.0.tools.0.parameters.properties.message.encrypted").Exists() {
+			if ojson.GetBytes(body, "input.0.role").String() != "user" || ojson.GetBytes(body, "input.0.content.0.text").String() != "override-task-body" || ojson.GetBytes(body, "input.1").Raw != siwcProtectedItem || ojson.GetBytes(body, "input.2.tools.0.name").String() != "collaboration-optimize" || !ojson.GetBytes(body, "input.2.tools.0.tools.0.parameters.properties.message.encrypted").Bool() {
 				t.Fatalf("bad upstream payload %s", body)
 			}
 			if ws {
@@ -119,18 +120,23 @@ func TestSIWCAgentTransport(t *testing.T) {
 func TestSIWCConnectionScopes(t *testing.T) {
 	a, b := &websocket.Conn{}, &websocket.Conn{}
 	s := &codexWebsocketSession{conn: a}
-	s.bindSIWCCollaboration(a, &helps.SIWCCollaboration{PlainTools: 1})
+	s.bindSIWCCollaboration(a, &helps.SIWCCollaboration{SIWCToolSet: helps.SIWCToolSet{MappedTools: 1, PlainTools: 1}})
 	s.setMultiAgentV2Optimized(a, true)
 	first := &helps.SIWCCollaboration{Inherit: true}
 	s.bindSIWCCollaboration(a, first)
-	s.bindSIWCCollaboration(a, &helps.SIWCCollaboration{PlainTools: 2})
+	s.bindSIWCCollaboration(a, &helps.SIWCCollaboration{SIWCToolSet: helps.SIWCToolSet{MappedTools: 2}})
 	if first.PlainTools != 1 {
 		t.Fatal("overlapping turn replaced prior metadata")
+	}
+	protected := &helps.SIWCCollaboration{Inherit: true}
+	s.bindSIWCCollaboration(a, protected)
+	if protected.MappedTools != 2 || protected.PlainTools != 0 {
+		t.Fatal("inherited stale plaintext declaration")
 	}
 	s.conn = b
 	next := &helps.SIWCCollaboration{Inherit: true}
 	s.bindSIWCCollaboration(b, next)
-	if next.PlainTools != 0 {
+	if next.MappedTools != 0 || next.PlainTools != 0 {
 		t.Fatal("new connection inherited a prior declaration")
 	}
 }
@@ -149,6 +155,24 @@ func TestSIWCCapabilityErrorIsRequestScoped(t *testing.T) {
 		var scoped cliproxyexecutor.RequestScopedError
 		if !errors.As(err, &scoped) || !scoped.IsRequestScoped() {
 			t.Fatalf("not request scoped: %v", err)
+		}
+	}
+}
+
+func TestSIWCProtectedHistoryRetainsUpstreamError(t *testing.T) {
+	const event = `{"type":"response.failed","response":{"error":{"type":"invalid_request_error","code":"invalid_encrypted_content","param":"input.185","message":"upstream rejection"}}}`
+	for _, turn := range []*helps.SIWCCollaboration{nil, {}, {ProtectedInput: true}} {
+		got, _, ok := codexTurnFailureErr(turn, []byte(event), false)
+		if !ok || got.StatusCode() != http.StatusBadRequest {
+			t.Fatal("unexpected error status")
+		}
+		code := ojson.Get(got.Error(), "error.code").String()
+		if turn != nil && turn.ProtectedInput {
+			if code != "invalid_encrypted_content" || ojson.Get(got.Error(), "error.param").String() != "input.185" || !got.IsRequestScoped() {
+				t.Fatal("lost protected input error")
+			}
+		} else if code != "thinking_signature_invalid" {
+			t.Fatal("changed ordinary reasoning classification")
 		}
 	}
 }

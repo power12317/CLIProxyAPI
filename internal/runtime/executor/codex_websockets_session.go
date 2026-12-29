@@ -78,7 +78,7 @@ type codexWebsocketSession struct {
 	connCfg                   *config.Config
 	hasConnCfg                bool
 	multiAgentV2OptimizedConn *websocket.Conn
-	siwcPlainTools            uint8
+	siwcTools                 helps.SIWCToolSet
 	lifecycleBindMu           sync.Mutex
 	lifecycle                 cliproxyexecutor.ExecutionLifecycle
 	lifecycleModel            string
@@ -388,9 +388,9 @@ func (s *codexWebsocketSession) bindSIWCCollaboration(conn *websocket.Conn, turn
 		return
 	}
 	if turn.Inherit && s.multiAgentV2OptimizedConn == conn {
-		turn.InheritTools(s.siwcPlainTools)
+		turn.InheritTools(s.siwcTools)
 	}
-	s.siwcPlainTools = turn.PlainTools
+	s.siwcTools = turn.SIWCToolSet
 }
 
 func (s *codexWebsocketSession) setMultiAgentV2Optimized(conn *websocket.Conn, optimized bool) {

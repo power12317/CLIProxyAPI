@@ -936,6 +936,7 @@ func (h *OpenAIResponsesAPIHandler) prepareCodexMultiAgentV2ToolsDoc(c *gin.Cont
 		requestHeaders,
 		cfg.Client.Codex.OptimizeMultiAgentV2,
 		homeEnabled,
+		h.AuthManager != nil,
 		cfg.Client.Codex.ExtraUserAgents...,
 	)
 	if prepared && c != nil {

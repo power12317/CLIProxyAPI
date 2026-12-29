@@ -25,6 +25,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
+	multiagentv2 "github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/optimize-multi-agent-v2"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexvideo"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -1619,6 +1620,14 @@ func prepareRequestAfterAuth(ctx context.Context, executor ProviderExecutor, aut
 	}
 	if _, fromHome := opts.ExecutionLifecycle.(*HomeDispatchSelection); fromHome && provider == copilot.Provider {
 		setHomeCopilotCallerScope(ctx, &opts)
+	}
+	if opts.SourceFormat == sdktranslator.FormatOpenAIResponse && !IsCodexUseSIWCForRequest(ctx, auth, opts.Headers) {
+		if prepared, changed := multiagentv2.PrepareNonSIWCCollaboration(ctx, req.Payload); changed {
+			if bytes.Equal(opts.OriginalRequest, req.Payload) {
+				opts.OriginalRequest = prepared
+			}
+			req.Payload = prepared
+		}
 	}
 	if planner, ok := executor.(interface {
 		PlanRequestRoute(context.Context, *Auth, cliproxyexecutor.Request, cliproxyexecutor.Options, bool) (cliproxyexecutor.Options, error)
