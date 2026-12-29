@@ -170,15 +170,29 @@ func codexTerminalFailureErr(eventData []byte) (statusErr, []byte, bool) {
 }
 
 func codexTerminalFailureErrWithCooling(eventData []byte, modelLevelCooling bool) (statusErr, []byte, bool) {
-	if streamErr, body, ok := codexTerminalStreamErrWithCooling(eventData, modelLevelCooling); ok {
-		return streamErr, body, true
-	}
+	return codexTurnFailureErr(nil, eventData, modelLevelCooling)
+}
+
+func codexTurnFailureErr(turn *helps.SIWCCollaboration, eventData []byte, modelLevelCooling bool) (statusErr, []byte, bool) {
 	body, ok := codexTerminalFailureBody(eventData)
 	if !ok {
 		return statusErr{}, nil, false
 	}
+	status := http.StatusBadRequest
+	if !codexTerminalStreamErrShouldHandle(body) {
+		status = codexTerminalFailureStatus(body)
+	}
 	headers := parseCodexWebsocketErrorHeaders(eventData)
-	return newCodexStatusErrWithHeadersAndCooling(codexTerminalFailureStatus(body), headers, body, modelLevelCooling), body, true
+	return codexTurnStatusErr(turn, status, headers, body, modelLevelCooling), body, true
+}
+
+// A rejected protected agent task is not necessarily a reasoning signature
+// failure. Preserve the upstream error code and input location on this route.
+func codexTurnStatusErr(turn *helps.SIWCCollaboration, status int, headers http.Header, body []byte, cooling bool) statusErr {
+	if turn != nil && turn.ProtectedInput && status == http.StatusBadRequest && ojson.GetBytesNoCopy(body, "error.code").String() == "invalid_encrypted_content" {
+		return statusErr{code: status, msg: string(body), requestScoped: true}
+	}
+	return newCodexStatusErrWithHeadersAndCooling(status, headers, body, cooling)
 }
 
 func codexTerminalFailureStatus(body []byte) int {

@@ -179,20 +179,21 @@ func PrepareCodexMultiAgentV2Tools(ctx context.Context, headers http.Header, pay
 		return payload, codexMultiAgentV2ClientEnabled(ctx, headers, enabled, extraUserAgents...)
 	}
 	doc := ojson.NewDoc(payload)
-	changed, prepared := prepareCodexMultiAgentV2ToolsDoc(doc, ctx, headers, enabled, homeEnabled, extraUserAgents...)
+	changed, prepared := prepareCodexMultiAgentV2ToolsDoc(doc, ctx, headers, enabled, homeEnabled, false, extraUserAgents...)
 	if !changed {
 		return payload, prepared
 	}
 	return doc.Bytes(), prepared
 }
 
-// PrepareCodexMultiAgentV2ToolsDoc prepares collaboration tool definitions in doc at the
-// Responses API boundary without changing the collaboration namespace.
-func PrepareCodexMultiAgentV2ToolsDoc(doc *ojson.Doc, ctx context.Context, headers http.Header, enabled, homeEnabled bool, extraUserAgents ...string) (bool, bool) {
-	return prepareCodexMultiAgentV2ToolsDoc(doc, ctx, headers, enabled, homeEnabled, extraUserAgents...)
+// PrepareCodexMultiAgentV2ToolsDoc updates tool descriptions at ingress.
+// When routing is pending, only the selected credential can decide whether
+// collaboration arguments should retain their encryption annotations.
+func PrepareCodexMultiAgentV2ToolsDoc(doc *ojson.Doc, ctx context.Context, headers http.Header, enabled, homeEnabled, deferEncryption bool, extraUserAgents ...string) (bool, bool) {
+	return prepareCodexMultiAgentV2ToolsDoc(doc, ctx, headers, enabled, homeEnabled, deferEncryption, extraUserAgents...)
 }
 
-func prepareCodexMultiAgentV2ToolsDoc(doc *ojson.Doc, ctx context.Context, headers http.Header, enabled, homeEnabled bool, extraUserAgents ...string) (bool, bool) {
+func prepareCodexMultiAgentV2ToolsDoc(doc *ojson.Doc, ctx context.Context, headers http.Header, enabled, homeEnabled, deferEncryption bool, extraUserAgents ...string) (bool, bool) {
 	if !codexMultiAgentV2ClientEnabled(ctx, headers, enabled, extraUserAgents...) {
 		return false, false
 	}
@@ -205,10 +206,10 @@ func prepareCodexMultiAgentV2ToolsDoc(doc *ojson.Doc, ctx context.Context, heade
 		return false, true
 	}
 
-	return prepareCodexMultiAgentV2ToolsWithPathsDoc(doc, ctx, headers, homeEnabled, messageToolPaths), true
+	return prepareCodexMultiAgentV2ToolsWithPathsDoc(doc, ctx, headers, homeEnabled, messageToolPaths, deferEncryption), true
 }
 
-func prepareCodexMultiAgentV2ToolsWithPathsDoc(doc *ojson.Doc, ctx context.Context, headers http.Header, homeEnabled bool, messageToolPaths []string) bool {
+func prepareCodexMultiAgentV2ToolsWithPathsDoc(doc *ojson.Doc, ctx context.Context, headers http.Header, homeEnabled bool, messageToolPaths []string, deferEncryption bool) bool {
 	toolPaths := filterCodexSpawnAgentToolPathsDoc(doc, messageToolPaths)
 	var models []codexSpawnAgentModel
 	var formattedMarkdown string
@@ -216,6 +217,9 @@ func prepareCodexMultiAgentV2ToolsWithPathsDoc(doc *ojson.Doc, ctx context.Conte
 		models, formattedMarkdown = codexSpawnAgentModelsAndMarkdownForRequest(ctx, headers, homeEnabled)
 	}
 
+	if deferEncryption {
+		messageToolPaths = nil
+	}
 	return rewriteCodexCollaborationToolsDoc(doc, messageToolPaths, toolPaths, models, formattedMarkdown)
 }
 
@@ -276,7 +280,7 @@ func optimizeCodexMultiAgentV2RequestDocWithItems(doc *ojson.Doc, inputItems []o
 			toolsChanged = true
 		}
 	} else {
-		if prepareCodexMultiAgentV2ToolsWithPathsDoc(doc, ctx, headers, cfg.Home.Enabled, messageToolPaths) {
+		if prepareCodexMultiAgentV2ToolsWithPathsDoc(doc, ctx, headers, cfg.Home.Enabled, messageToolPaths, false) {
 			toolsChanged = true
 		}
 	}
@@ -1324,6 +1328,19 @@ func collectCodexToolPathsByNames(tools ojson.Result, path string, paths *[]stri
 			collectCodexToolPathsByNames(tool.Get("tools"), toolPath+".tools", paths, names)
 		}
 	}
+}
+
+// PrepareNonSIWCCollaboration completes the deferred part of Responses
+// preparation on the selected attempt, without mutating the shared request.
+func PrepareNonSIWCCollaboration(ctx context.Context, payload []byte) ([]byte, bool) {
+	if !codexMultiAgentV2ToolsPrepared(ctx) || !bytes.Contains(payload, []byte("encrypted")) {
+		return payload, false
+	}
+	doc := ojson.NewDoc(payload)
+	if hasCodexOptimizedCollaborationConflictDoc(doc) || !removeCodexCollaborationMessageEncryptionDoc(doc, codexCollaborationMessageToolPathsDoc(doc)) {
+		return payload, false
+	}
+	return doc.Bytes(), true
 }
 
 // removeCodexCollaborationMessageEncryption deletes the

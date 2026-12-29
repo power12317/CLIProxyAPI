@@ -20,10 +20,17 @@ const siwcCollaborationAlias = "collaboration-optimize"
 // SIWCCollaboration is owned by one response, never by a credential or a model.
 // Only the declared tool set may be inherited on the same live socket.
 type SIWCCollaboration struct {
-	PlainTools uint8
-	Inherit    bool
-	renamed    bool
-	explicit   map[string]string
+	SIWCToolSet
+	ProtectedInput bool
+	Inherit        bool
+	explicit       map[string]string
+}
+
+// Namespace restoration also applies to encrypted tools. Only the subset
+// declared plaintext may receive an inferred empty argument marker.
+type SIWCToolSet struct {
+	MappedTools uint8
+	PlainTools  uint8
 }
 
 func siwcMessageTool(name string) uint8 {
@@ -41,7 +48,7 @@ func siwcMessageTool(name string) uint8 {
 type SIWCAgentInputError struct{ field string }
 
 func (e *SIWCAgentInputError) Error() string {
-	return "SIWC cannot represent this agent task at " + e.field + "; reissue the task from the parent with plaintext and full context"
+	return "invalid SIWC collaboration input at " + e.field
 }
 func (*SIWCAgentInputError) IsRequestScoped() bool { return true }
 func (*SIWCAgentInputError) StatusCode() int       { return http.StatusBadRequest }
@@ -68,21 +75,44 @@ func PrepareCodexCollaboration(doc *ojson.Doc, items []ojson.Result, ctx context
 	if changed {
 		items = nil
 	}
-	return items, turn.PlainTools != 0, turn, nil
+	return items, turn.MappedTools != 0, turn, nil
 }
 
-// No opaque part is converted to input_text. Even a string in encrypted_content
-// can be a real sealed task, and it must not be forwarded as a user instruction.
-func adaptSIWCMessage(doc *ojson.Doc, item ojson.Result, path string) error {
+// Only fully textual messages can be converted to ordinary user messages.
+// Keep a protected item intact, including its routing metadata and part order.
+func (s *SIWCCollaboration) adaptSIWCMessage(doc *ojson.Doc, item ojson.Result, path string) error {
 	content := item.Get("content")
 	parts := content.Array()
-	if item.Get("encrypted_content").Exists() || !content.IsArray() || len(parts) == 0 {
+	sealed := item.Get("encrypted_content")
+	protected := sealed.Type == ojson.String && sealed.String() != ""
+	if sealed.Exists() && !protected {
+		return &SIWCAgentInputError{path + ".encrypted_content"}
+	}
+	if protected && !content.Exists() {
+		s.ProtectedInput = true
+		return nil
+	}
+	if !content.IsArray() || (len(parts) == 0 && !protected) {
 		return &SIWCAgentInputError{path + ".content"}
 	}
 	for i, part := range parts {
-		if part.Get("type").String() != "input_text" || part.Get("text").Type != ojson.String || part.Get("encrypted_content").Exists() {
-			return &SIWCAgentInputError{fmt.Sprintf("%s.content.%d", path, i)}
+		opaque := part.Get("encrypted_content")
+		switch part.Get("type").String() {
+		case "input_text":
+			if part.Get("text").Type == ojson.String && !opaque.Exists() {
+				continue
+			}
+		case "encrypted_content":
+			if opaque.Type == ojson.String && opaque.String() != "" {
+				protected = true
+				continue
+			}
 		}
+		return &SIWCAgentInputError{fmt.Sprintf("%s.content.%d", path, i)}
+	}
+	if protected {
+		s.ProtectedInput = true
+		return nil
 	}
 	// Keep routing context as data, never as a system/developer role.
 	author, recipient := item.Get("author").String(), item.Get("recipient").String()
@@ -109,6 +139,61 @@ func adaptSIWCMessage(doc *ojson.Doc, item ojson.Result, path string) error {
 		}
 	}
 	return nil
+}
+
+func (s *SIWCCollaboration) checkArgumentFlags(item ojson.Result) bool {
+	flags := item.Get("encrypted_function_args")
+	if !validSIWCArgumentFlags(flags) {
+		return false
+	}
+	if len(flags.Array()) > 0 || item.Get("encrypted_content").Type == ojson.String {
+		s.ProtectedInput = true
+	}
+	return true
+}
+
+func validSIWCArgumentFlags(flags ojson.Result) bool {
+	if !flags.Exists() || flags.Type == ojson.Null {
+		return true
+	}
+	if !flags.IsArray() {
+		return false
+	}
+	for _, field := range flags.Array() {
+		if field.Type != ojson.String || field.String() == "" {
+			return false
+		}
+	}
+	return true
+}
+
+func siwcToolSet(tools ojson.Result) SIWCToolSet {
+	var set SIWCToolSet
+	for _, tool := range tools.Array() {
+		bit := siwcMessageTool(tool.Get("name").String())
+		message := tool.Get("parameters.properties.message")
+		if bit == 0 || tool.Get("type").String() != "function" || message.Get("type").String() != "string" {
+			continue
+		}
+		declared := SIWCToolSet{MappedTools: bit, PlainTools: bit}
+		// An empty list asserts that *no* argument is encrypted.
+		tool.Get("parameters.properties").ForEach(func(_, property ojson.Result) bool {
+			if encrypted := property.Get("encrypted"); encrypted.Exists() && encrypted.Type != ojson.False {
+				declared.PlainTools = 0
+				return false
+			}
+			return true
+		})
+		set.merge(declared)
+	}
+	return set
+}
+
+func (set *SIWCToolSet) merge(other SIWCToolSet) {
+	// A protected declaration wins if the tool appears in multiple groups.
+	protected := (set.MappedTools &^ set.PlainTools) | (other.MappedTools &^ other.PlainTools)
+	set.MappedTools |= other.MappedTools
+	set.PlainTools = set.MappedTools &^ protected
 }
 
 func (s *SIWCCollaboration) prepare(doc *ojson.Doc, items []ojson.Result) (bool, error) {
@@ -143,12 +228,12 @@ func (s *SIWCCollaboration) prepare(doc *ojson.Doc, items []ojson.Result) (bool,
 			collect(item.Get("tools"), fmt.Sprintf("input.%d.tools", i))
 		case "function_call":
 			if item.Get("namespace").String() == "collaboration" && siwcMessageTool(item.Get("name").String()) != 0 {
-				if flags := item.Get("encrypted_function_args"); flags.Exists() && flags.Type != ojson.Null && (!flags.IsArray() || len(flags.Array()) != 0) {
+				if !s.checkArgumentFlags(item) {
 					return false, &SIWCAgentInputError{fmt.Sprintf("input.%d.encrypted_function_args", i)}
 				}
 			}
 		case "agent_message":
-			if err := adaptSIWCMessage(doc, item, "input."+strconv.Itoa(i)); err != nil {
+			if err := s.adaptSIWCMessage(doc, item, "input."+strconv.Itoa(i)); err != nil {
 				return false, err
 			}
 			changed = true
@@ -162,30 +247,17 @@ func (s *SIWCCollaboration) prepare(doc *ojson.Doc, items []ojson.Result) (bool,
 		return false, &SIWCAgentInputError{"tools.collaboration-optimize"}
 	}
 	for _, path := range namespaces {
-		var mask uint8
-		for j, tool := range doc.Get(path + ".tools").Array() {
-			bit := siwcMessageTool(tool.Get("name").String())
-			if bit == 0 || tool.Get("type").String() != "function" || tool.Get("parameters.properties.message.type").String() != "string" {
-				continue
-			}
-			mask |= bit
-			if tool.Get("parameters.properties.message.encrypted").Exists() {
-				if err := doc.Delete(fmt.Sprintf("%s.tools.%d.parameters.properties.message.encrypted", path, j)); err != nil {
-					return false, err
-				}
-			}
-		}
-		if mask == 0 {
+		set := siwcToolSet(doc.Get(path + ".tools"))
+		if set.MappedTools == 0 {
 			continue
 		}
-		s.renamed = true
-		s.PlainTools |= mask
+		s.merge(set)
 		if err := doc.Set(path+".name", siwcCollaborationAlias); err != nil {
 			return false, err
 		}
 		changed = true
 	}
-	if s.PlainTools == 0 && !s.Inherit {
+	if s.MappedTools == 0 && !s.Inherit {
 		return changed, nil
 	}
 	for i, item := range items {
@@ -194,7 +266,7 @@ func (s *SIWCCollaboration) prepare(doc *ojson.Doc, items []ojson.Result) (bool,
 		}
 		path := "input." + strconv.Itoa(i)
 		if name := rewriteSIWCReference(doc, path+".", item, "collaboration", siwcCollaborationAlias); name != "" {
-			if flags := item.Get("encrypted_function_args"); siwcMessageTool(name) != 0 && flags.Exists() && flags.Type != ojson.Null && (!flags.IsArray() || len(flags.Array()) != 0) {
+			if siwcMessageTool(name) != 0 && !s.checkArgumentFlags(item) {
 				return false, &SIWCAgentInputError{path + ".encrypted_function_args"}
 			}
 			changed = true
@@ -244,6 +316,31 @@ func rewriteSIWCReference(doc *ojson.Doc, path string, item ojson.Result, from, 
 	return ""
 }
 
+// A declaration alone is insufficient on partial events or when the
+// provider returns an opaque token in place of the message.
+func siwcReadableArguments(item ojson.Result) bool {
+	if item.Get("encrypted_content").Exists() {
+		return false
+	}
+	arguments := item.Get("arguments").String()
+	if !ojson.Valid(arguments) {
+		return false
+	}
+	args := ojson.Parse(arguments)
+	message := args.Get("message")
+	if message.Type != ojson.String || args.Get("encrypted_content").Exists() {
+		return false
+	}
+	text := strings.TrimSpace(message.String())
+	if text == "" || strings.HasPrefix(text, "gAAAA") {
+		return false
+	}
+	if len(text) >= 64 && strings.Trim(text, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/=_-") == "" {
+		return false
+	}
+	return true
+}
+
 // Restore is called sequentially on stream events and on the terminal response.
 // Preserve any explicit encrypted parameter list, even when a later copy of the
 // same call omits the field. Never infer plaintext for unrelated calls.
@@ -251,7 +348,7 @@ func (s *SIWCCollaboration) Restore(payload []byte, optimized bool) []byte {
 	if s == nil {
 		return RestoreCodexMultiAgentV2Response(payload, optimized)
 	}
-	if !s.renamed || !bytes.Contains(payload, []byte(siwcCollaborationAlias)) {
+	if s.MappedTools == 0 || !bytes.Contains(payload, []byte(siwcCollaborationAlias)) {
 		return payload
 	}
 	doc := ojson.NewDoc(payload)
@@ -260,13 +357,13 @@ func (s *SIWCCollaboration) Restore(payload []byte, optimized bool) []byte {
 			return
 		}
 		name := rewriteSIWCReference(doc, path, item, siwcCollaborationAlias, "collaboration")
-		if siwcMessageTool(name)&s.PlainTools == 0 {
+		if siwcMessageTool(name)&s.MappedTools == 0 {
 			return
 		}
 		flags := item.Get("encrypted_function_args")
 		id := item.Get("call_id").String()
-		if flags.Exists() && flags.Type != ojson.Null {
-			if id != "" && (!flags.IsArray() || len(flags.Array()) != 0) {
+		if flags.Exists() {
+			if id != "" && validSIWCArgumentFlags(flags) {
 				if s.explicit == nil {
 					s.explicit = make(map[string]string)
 				}
@@ -276,6 +373,9 @@ func (s *SIWCCollaboration) Restore(payload []byte, optimized bool) []byte {
 		}
 		raw := s.explicit[id]
 		if raw == "" {
+			if siwcMessageTool(name)&s.PlainTools == 0 || !siwcReadableArguments(item) {
+				return
+			}
 			raw = "[]"
 		}
 		_ = doc.SetRaw(path+"encrypted_function_args", raw)
@@ -306,19 +406,14 @@ func (s *SIWCCollaboration) Restore(payload []byte, optimized bool) []byte {
 // ConfirmTools only reads the finalized payload. User filters can remove a
 // function or restore the encrypted schema at the final payload barrier.
 func (s *SIWCCollaboration) ConfirmTools(doc *ojson.Doc) {
-	if s == nil || s.PlainTools == 0 {
+	if s == nil || s.MappedTools == 0 {
 		return
 	}
-	var mask uint8
+	var final SIWCToolSet
 	scan := func(tools ojson.Result) {
 		for _, group := range tools.Array() {
-			if group.Get("name").String() != siwcCollaborationAlias || group.Get("type").String() != "namespace" {
-				continue
-			}
-			for _, tool := range group.Get("tools").Array() {
-				if tool.Get("type").String() == "function" && tool.Get("parameters.properties.message.type").String() == "string" && !tool.Get("parameters.properties.message.encrypted").Bool() {
-					mask |= siwcMessageTool(tool.Get("name").String())
-				}
+			if group.Get("name").String() == siwcCollaborationAlias && group.Get("type").String() == "namespace" {
+				final.merge(siwcToolSet(group.Get("tools")))
 			}
 		}
 	}
@@ -328,12 +423,12 @@ func (s *SIWCCollaboration) ConfirmTools(doc *ojson.Doc) {
 			scan(item.Get("tools"))
 		}
 	}
-	s.PlainTools &= mask
+	s.MappedTools &= final.MappedTools
+	s.PlainTools &= final.PlainTools
 }
 
-func (s *SIWCCollaboration) InheritTools(mask uint8) {
+func (s *SIWCCollaboration) InheritTools(set SIWCToolSet) {
 	if s != nil && s.Inherit {
-		s.PlainTools = mask
-		s.renamed = mask != 0
+		s.SIWCToolSet = set
 	}
 }

@@ -33,8 +33,8 @@ func TestSIWCCollaborationRequest(t *testing.T) {
 				t.Fatal("unrelated schema changed")
 			}
 			for _, i := range []string{"0", "1", "2"} {
-				if doc.Get(path + ".0.tools." + i + ".parameters.properties.message.encrypted").Exists() {
-					t.Fatal("encrypted declaration")
+				if !doc.Get(path + ".0.tools." + i + ".parameters.properties.message.encrypted").Bool() {
+					t.Fatal("lost encrypted declaration")
 				}
 			}
 			if doc.Get("input.0.type").String() != "message" || doc.Get("input.0.role").String() != "user" || !strings.Contains(doc.Get("input.0.content.0.text").String(), "/root/a") || !strings.HasSuffix(doc.Get("input.0.content.0.text").String(), "NEW_TASK") || doc.Get("input.0.content.1.text").String() != " keep exactly " {
@@ -52,19 +52,42 @@ func TestSIWCCollaborationRequest(t *testing.T) {
 			_ = doc.Delete(path + ".0.tools.2")
 			before := doc.String()
 			state.ConfirmTools(doc)
-			if state.PlainTools != siwcMessageTool("send_message") || doc.String() != before {
+			if state.PlainTools != 0 || doc.String() != before {
 				t.Fatal("final payload did not win")
 			}
 		}
 	}
 }
 
-func TestSIWCRejectsOpaqueTaskWithoutLeakingOrRetrying(t *testing.T) {
+func TestSIWCOpaqueHistoryIsForwarded(t *testing.T) {
+	const sealed = `{"id":"amsg_1","type":"agent_message","author":"/root","recipient":"/root/worker","internal_chat_message_metadata_passthrough":{"keep":true},"content":[{"type":"input_text","text":"NEW_TASK"},{"type":"encrypted_content","encrypted_content":"sealed-task"}]}`
+	const call = `{"type":"function_call","namespace":"collaboration","name":"spawn_agent","call_id":"original","encrypted_function_args":["message"],"arguments":"opaque","encrypted_content":"sealed-call"}`
+	for _, tools := range []string{"[]", siwcTestTools} {
+		doc := ojson.NewDocString(`{"tools":` + tools + `,"input":[` + strings.Repeat(`{"type":"message","role":"user","content":"history"},`, 184) + call + "," + sealed + `,{"type":"agent_message","content":[{"type":"input_text","text":"next"}]}]}`)
+		_, _, _, err := PrepareCodexCollaboration(doc, nil, context.Background(), nil, &config.Config{}, nil, false, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if doc.Get("input.185").Raw != sealed || doc.Get("input.186.role").String() != "user" || len(doc.Get("input").Array()) != 187 {
+			t.Fatal("lost mixed history")
+		}
+		want := call
+		if tools != "[]" {
+			want = strings.Replace(call, "collaboration", siwcCollaborationAlias, 1)
+		}
+		if doc.Get("input.184").Raw != want {
+			t.Fatal("changed protected function call")
+		}
+	}
+}
+
+func TestSIWCRejectsMalformedTask(t *testing.T) {
 	for _, item := range []string{
-		`{"type":"agent_message","content":[{"type":"input_text","text":"NEW_TASK"},{"type":"encrypted_content","encrypted_content":"SENSITIVE"}]}`,
+		`{"type":"agent_message","content":[{"type":"encrypted_content","encrypted_content":7}]}`,
+		`{"type":"agent_message","content":[{"type":"encrypted_content","encrypted_content":"opaque"},{"type":"unsupported"}]}`,
 		`{"type":"agent_message","content":[{"type":"input_text","text":"SENSITIVE","encrypted_content":"hidden"}]}`,
 		`{"type":"agent_message","content":[]}`,
-		`{"type":"function_call","namespace":"collaboration","name":"spawn_agent","encrypted_function_args":["message"],"arguments":"SENSITIVE"}`,
+		`{"type":"function_call","namespace":"collaboration","name":"spawn_agent","encrypted_function_args":true,"arguments":"SENSITIVE"}`,
 	} {
 		body := `{"input":[` + item + `]}`
 		for _, siwc := range []bool{true, false} {
@@ -85,26 +108,26 @@ func TestSIWCRejectsOpaqueTaskWithoutLeakingOrRetrying(t *testing.T) {
 }
 
 func TestSIWCResponseFlagsAndIsolation(t *testing.T) {
-	s := &SIWCCollaboration{PlainTools: 7, renamed: true}
+	s := &SIWCCollaboration{SIWCToolSet: SIWCToolSet{MappedTools: 7, PlainTools: 7}}
 	for _, name := range []string{"spawn_agent", "send_message", "followup_task", "wait_agent", "interrupt_agent"} {
 		for _, form := range []string{`"namespace":"collaboration-optimize","name":"` + name + `"`, `"name":"collaboration-optimize__` + name + `"`, `"name":"collaboration-optimize.` + name + `"`} {
-			call := `{"type":"function_call","call_id":"c",` + form + `,"arguments":"collaboration-optimize"}`
+			call := `{"type":"function_call","call_id":"c",` + form + `,"arguments":"{\"message\":\"collaboration-optimize\"}"}`
 			for _, pair := range [][2]string{{`{"type":"response.output_item.added","item":` + call + `}`, "item"}, {`{"type":"response.output_item.done","item":` + call + `}`, "item"}, {`{"type":"response.completed","response":{"output":[` + call + `]}}`, "response.output.0"}, {`{"output":[` + call + `]}`, "output.0"}} {
 				got := ojson.GetBytes(s.Restore([]byte(pair[0]), true), pair[1])
-				if got.Get("namespace").String() != "collaboration" || got.Get("name").String() != name || got.Get("arguments").String() != "collaboration-optimize" || got.Get("call_id").String() != "c" || (got.Get("encrypted_function_args").Raw == "[]") != (siwcMessageTool(name) != 0) {
+				if got.Get("namespace").String() != "collaboration" || got.Get("name").String() != name || got.Get("arguments").String() != `{"message":"collaboration-optimize"}` || got.Get("call_id").String() != "c" || (got.Get("encrypted_function_args").Raw == "[]") != (siwcMessageTool(name) != 0) {
 					t.Fatalf("unexpected call: %s", got.Raw)
 				}
 			}
 		}
 	}
-	marked := `{"type":"function_call","namespace":"collaboration-optimize","name":"send_message","call_id":"explicit","encrypted_function_args":["message"]}`
+	marked := `{"type":"function_call","namespace":"collaboration-optimize","name":"send_message","call_id":"explicit","arguments":"{\"message\":\"task\"}","encrypted_function_args":["message"]}`
 	missing := strings.ReplaceAll(marked, `,"encrypted_function_args":["message"]`, "")
 	for _, call := range []string{marked, missing} {
 		if got := ojson.GetBytes(s.Restore([]byte(call), true), "encrypted_function_args").Raw; got != `["message"]` {
 			t.Fatalf("lost explicit marker %s", got)
 		}
 	}
-	other := &SIWCCollaboration{PlainTools: 7, renamed: true}
+	other := &SIWCCollaboration{SIWCToolSet: SIWCToolSet{MappedTools: 7, PlainTools: 7}}
 	if got := ojson.GetBytes(other.Restore([]byte(missing), true), "encrypted_function_args").Raw; got != "[]" {
 		t.Fatal("call metadata crossed turns")
 	}
@@ -137,8 +160,57 @@ func TestSIWCNonAgentContinuation(t *testing.T) {
 	if err != nil || doc.String() != before || !s.Inherit || s.PlainTools != 0 {
 		t.Fatal("unrelated continuation changed")
 	}
-	s.InheritTools(1)
-	if s.PlainTools != 1 || !s.renamed {
+	s.InheritTools(SIWCToolSet{MappedTools: 1, PlainTools: 1})
+	if s.PlainTools != 1 || s.MappedTools != 1 {
 		t.Fatal("missing inherited collaboration tools")
+	}
+}
+
+func TestSIWCProtectedAndPlainTools(t *testing.T) {
+	doc := ojson.NewDocString(`{"input":[]}`)
+	_ = doc.SetRaw("tools", siwcTestTools)
+	_ = doc.Delete("tools.0.tools.1.parameters.properties.message.encrypted")
+	_ = doc.Set("tools.0.tools.2.parameters.properties.message.encrypted", false)
+	_, _, state, err := PrepareCodexCollaboration(doc, nil, context.Background(), nil, &config.Config{}, nil, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.ConfirmTools(doc)
+	if state.MappedTools != 7 || state.PlainTools != 6 {
+		t.Fatal("mixed tool declarations were not preserved")
+	}
+	for _, tc := range []struct{ name, flags, expected string }{
+		{"spawn_agent", "", ""}, {"spawn_agent", "null", "null"}, {"spawn_agent", "[]", "[]"}, {"spawn_agent", `["message"]`, `["message"]`},
+		{"send_message", "", "[]"}, {"send_message", "null", "null"}, {"followup_task", "", "[]"},
+	} {
+		call := ojson.NewDocString(`{"type":"function_call","namespace":"collaboration-optimize","call_id":"call","arguments":"{\"message\":\"test message\"}"}`)
+		_ = call.Set("name", tc.name)
+		if tc.flags != "" {
+			_ = call.SetRaw("encrypted_function_args", tc.flags)
+		}
+		turn := &SIWCCollaboration{Inherit: true}
+		turn.InheritTools(state.SIWCToolSet)
+		got := ojson.ParseBytes(turn.Restore(call.Bytes(), true))
+		if got.Get("namespace").String() != "collaboration" || got.Get("encrypted_function_args").Raw != tc.expected {
+			t.Errorf("%s, flags %q: unexpected marker", tc.name, tc.flags)
+		}
+		_ = call.Delete("encrypted_function_args")
+		next := ojson.ParseBytes(turn.Restore(call.Bytes(), true))
+		if next.Get("encrypted_function_args").Raw != tc.expected {
+			t.Error("marker not retained across events")
+		}
+	}
+	for _, args := range []string{`{"message":"gAAAA-sealed"}`, `{"message":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}`, `{"message":"incomplete"`, `{}`, `{"encrypted_content":"opaque","message":"test"}`} {
+		call := ojson.NewDocString(`{"type":"function_call","name":"send_message","namespace":"collaboration-optimize"}`)
+		_ = call.Set("arguments", args)
+		if ojson.GetBytes(state.Restore(call.Bytes(), true), "encrypted_function_args").Exists() {
+			t.Error("inferred plaintext for uncertain arguments")
+		}
+	}
+	_ = doc.Set("tools.0.tools.1.parameters.properties.message.encrypted", true)
+	before := doc.String()
+	state.ConfirmTools(doc)
+	if state.PlainTools != 4 || doc.String() != before {
+		t.Fatal("final payload policy not respected")
 	}
 }
