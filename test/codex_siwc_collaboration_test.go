@@ -26,7 +26,7 @@ func TestSIWCProtectedCollaborationRoundTrip(t *testing.T) {
 	const task = `{"type":"agent_message","author":"/root","recipient":"/root/a","content":[{"type":"input_text","text":"Message Type: NEW_TASK\nTask name: /root/a\nSender: /root\nPayload:\n"},{"type":"encrypted_content","encrypted_content":"sealed-test-task"}]}`
 	const tools = `[{"type":"namespace","name":"collaboration","tools":[{"type":"function","name":"spawn_agent","parameters":{"type":"object","properties":{"message":{"type":"string","encrypted":true}}}}]}]`
 	const denied = `{"error":{"code":"%s","message":"unsupported test input","param":"input","type":"invalid_request_error"}}`
-	const call = `{"type":"function_call","namespace":"collaboration-optimize","name":"spawn_agent","call_id":"c1","arguments":"{\"message\":\"sealed-reply\"}","encrypted_function_args":["message"]}`
+	const call = `{"type":"function_call","namespace":"workers","name":"create_worker","call_id":"c1","arguments":"{\"message\":\"sealed-reply\"}","encrypted_function_args":["message"]}`
 	const done = `{"type":"response.completed","response":{"object":"response","id":"resp_1","status":"completed","output":[` + call + `]}}`
 	for _, mode := range []string{"http", "stream", "ws", "subscription_sharing_unsupported_capability", "invalid_encrypted_content"} {
 		t.Run(mode, func(t *testing.T) {
@@ -43,7 +43,7 @@ func TestSIWCProtectedCollaborationRoundTrip(t *testing.T) {
 				}
 				data := ojson.ParseBytes(raw)
 				agent := data.Get("input.185")
-				if agent.Get("type").String() != "message" || agent.Get("role").String() != "user" || agent.Get("content").Raw != ojson.Get(task, "content").Raw || len(data.Get("input").Array()) != 186 || data.Get("tools.0.tools.0.parameters.properties.message.encrypted").Exists() || data.Get("tools.0.name").String() != "collaboration-optimize" {
+				if agent.Get("type").String() != "message" || agent.Get("role").String() != "user" || agent.Get("content").Raw != ojson.Get(task, "content").Raw || len(data.Get("input").Array()) != 186 || data.Get("tools.0.tools.0.parameters.properties.message.encrypted").Exists() || data.Get("tools.0.name").String() != "workers" || data.Get("tools.0.tools.0.name").String() != "create_worker" {
 					t.Errorf("history or declaration changed: count=%d, protected=%t, declaration=%s", len(data.Get("input").Array()), agent.Get("content").Raw == ojson.Get(task, "content").Raw, data.Get("tools.0.tools.0.parameters.properties.message.encrypted").Raw)
 				}
 				if mode == "subscription_sharing_unsupported_capability" || mode == "invalid_encrypted_content" {
@@ -106,7 +106,7 @@ func TestSIWCProtectedCollaborationRoundTrip(t *testing.T) {
 					t.Fatalf("status %d: %s", w.Code, reply)
 				}
 			}
-			if calls.Load() != 1 || !strings.Contains(reply, `"encrypted_function_args":["message"]`) || !strings.Contains(reply, `"namespace":"collaboration"`) || !strings.Contains(reply, "sealed-reply") {
+			if calls.Load() != 1 || !strings.Contains(reply, `"name":"spawn_agent"`) || !strings.Contains(reply, `"encrypted_function_args":["message"]`) || !strings.Contains(reply, `"namespace":"collaboration"`) || !strings.Contains(reply, "sealed-reply") {
 				t.Fatalf("wrong response or call count %d: %s", calls.Load(), reply)
 			}
 		})
