@@ -43,7 +43,7 @@ func TestSIWCProtectedCollaborationRoundTrip(t *testing.T) {
 				}
 				data := ojson.ParseBytes(raw)
 				agent := data.Get("input.185")
-				if agent.Get("type").String() != "message" || agent.Get("role").String() != "user" || agent.Get("content").Raw != ojson.Get(task, "content").Raw || len(data.Get("input").Array()) != 186 || !data.Get("tools.0.tools.0.parameters.properties.message.encrypted").Bool() || data.Get("tools.0.name").String() != "collaboration-optimize" {
+				if agent.Get("type").String() != "message" || agent.Get("role").String() != "user" || agent.Get("content").Raw != ojson.Get(task, "content").Raw || len(data.Get("input").Array()) != 186 || data.Get("tools.0.tools.0.parameters.properties.message.encrypted").Exists() || data.Get("tools.0.name").String() != "collaboration-optimize" {
 					t.Errorf("history or declaration changed: count=%d, protected=%t, declaration=%s", len(data.Get("input").Array()), agent.Get("content").Raw == ojson.Get(task, "content").Raw, data.Get("tools.0.tools.0.parameters.properties.message.encrypted").Raw)
 				}
 				if mode == "subscription_sharing_unsupported_capability" || mode == "invalid_encrypted_content" {

@@ -258,6 +258,19 @@ func (s *SIWCCollaboration) prepare(doc *ojson.Doc, items []ojson.Result) (bool,
 		return false, &SIWCAgentInputError{"tools.collaboration-optimize"}
 	}
 	for _, path := range namespaces {
+		// SIWC accepts client-side collaboration, but rejects encrypted
+		// task parts in user messages. Request plaintext at the producer.
+		for i, tool := range doc.Get(path + ".tools").Array() {
+			if tool.Get("type").String() != "function" || siwcMessageTool(tool.Get("name").String()) == 0 {
+				continue
+			}
+			message := tool.Get("parameters.properties.message")
+			if message.Get("type").String() == "string" && message.Get("encrypted").Bool() {
+				if err := doc.Delete(fmt.Sprintf("%s.tools.%d.parameters.properties.message.encrypted", path, i)); err != nil {
+					return false, err
+				}
+			}
+		}
 		set := siwcToolSet(doc.Get(path + ".tools"))
 		if set.MappedTools == 0 {
 			continue
@@ -330,7 +343,7 @@ func rewriteSIWCReference(doc *ojson.Doc, path string, item ojson.Result, from, 
 // A declaration alone is insufficient on partial events or when the
 // provider returns an opaque token in place of the message.
 func siwcReadableArguments(item ojson.Result) bool {
-	if item.Get("encrypted_content").Exists() {
+	if item.Get("encrypted_content").Type != ojson.Null {
 		return false
 	}
 	arguments := item.Get("arguments").String()
@@ -339,7 +352,7 @@ func siwcReadableArguments(item ojson.Result) bool {
 	}
 	args := ojson.Parse(arguments)
 	message := args.Get("message")
-	if message.Type != ojson.String || args.Get("encrypted_content").Exists() {
+	if message.Type != ojson.String || args.Get("encrypted_content").Type != ojson.Null {
 		return false
 	}
 	text := strings.TrimSpace(message.String())
@@ -373,7 +386,10 @@ func (s *SIWCCollaboration) Restore(payload []byte, optimized bool) []byte {
 		}
 		flags := item.Get("encrypted_function_args")
 		id := item.Get("call_id").String()
-		if flags.Exists() {
+		// Codex treats null like an omitted marker. A partial null must
+		// not hide an explicit encrypted list or prevent a later clear task.
+		plain := siwcMessageTool(name)&s.PlainTools != 0
+		if flags.Exists() && (!plain || flags.Type != ojson.Null) {
 			if id != "" && validSIWCArgumentFlags(flags) {
 				if s.explicit == nil {
 					s.explicit = make(map[string]string)
@@ -384,7 +400,7 @@ func (s *SIWCCollaboration) Restore(payload []byte, optimized bool) []byte {
 		}
 		raw := s.explicit[id]
 		if raw == "" {
-			if siwcMessageTool(name)&s.PlainTools == 0 || !siwcReadableArguments(item) {
+			if !plain || !siwcReadableArguments(item) {
 				return
 			}
 			raw = "[]"

@@ -33,8 +33,8 @@ func TestSIWCCollaborationRequest(t *testing.T) {
 				t.Fatal("unrelated schema changed")
 			}
 			for _, i := range []string{"0", "1", "2"} {
-				if !doc.Get(path + ".0.tools." + i + ".parameters.properties.message.encrypted").Bool() {
-					t.Fatal("lost encrypted declaration")
+				if doc.Get(path + ".0.tools." + i + ".parameters.properties.message.encrypted").Exists() {
+					t.Fatal("SIWC still requests an encrypted task")
 				}
 			}
 			if doc.Get("input.0.type").String() != "message" || doc.Get("input.0.role").String() != "user" || !strings.Contains(doc.Get("input.0.content.0.text").String(), "/root/a") || !strings.HasSuffix(doc.Get("input.0.content.0.text").String(), "NEW_TASK") || doc.Get("input.0.content.1.text").String() != " keep exactly " {
@@ -52,7 +52,7 @@ func TestSIWCCollaborationRequest(t *testing.T) {
 			_ = doc.Delete(path + ".0.tools.2")
 			before := doc.String()
 			state.ConfirmTools(doc)
-			if state.PlainTools != 0 || doc.String() != before {
+			if state.PlainTools != siwcMessageTool("send_message") || doc.String() != before {
 				t.Fatal("final payload did not win")
 			}
 		}
@@ -183,13 +183,18 @@ func TestSIWCProtectedAndPlainTools(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if state.PlainTools != 7 || doc.Get("tools.0.tools.0.parameters.properties.message.encrypted").Exists() {
+		t.Fatal("SIWC should request plaintext before payload rules")
+	}
+	// Explicit payload overrides can still protect individual tools.
+	_ = doc.Set("tools.0.tools.0.parameters.properties.message.encrypted", true)
 	state.ConfirmTools(doc)
 	if state.MappedTools != 7 || state.PlainTools != 6 {
 		t.Fatal("mixed tool declarations were not preserved")
 	}
 	for _, tc := range []struct{ name, flags, expected string }{
 		{"spawn_agent", "", ""}, {"spawn_agent", "null", "null"}, {"spawn_agent", "[]", "[]"}, {"spawn_agent", `["message"]`, `["message"]`},
-		{"send_message", "", "[]"}, {"send_message", "null", "null"}, {"followup_task", "", "[]"},
+		{"send_message", "", "[]"}, {"send_message", "null", "[]"}, {"followup_task", "", "[]"},
 	} {
 		call := ojson.NewDocString(`{"type":"function_call","namespace":"collaboration-optimize","call_id":"call","arguments":"{\"message\":\"test message\"}"}`)
 		_ = call.Set("name", tc.name)
@@ -273,5 +278,28 @@ func TestSIWCProtectedRoutingWithoutHeader(t *testing.T) {
 		if got.Get("encrypted_content").String() != "top" && (parts[0].Get("type").String() != "encrypted_content" || parts[0].Get("encrypted_content").String() != "only" || parts[0].Get("text").Exists()) {
 			t.Fatal("rewrote sealed task")
 		}
+	}
+}
+
+func TestSIWCPlaintextAfterPartialNull(t *testing.T) {
+	doc := ojson.NewDocString(`{"tools":` + siwcTestTools + `}`)
+	_, _, turn, err := PrepareCodexCollaboration(doc, nil, context.Background(), nil, &config.Config{}, nil, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn.ConfirmTools(doc)
+	const opened = `{"type":"response.output_item.added","item":{"type":"function_call","namespace":"collaboration-optimize","name":"spawn_agent","arguments":"","call_id":"task","encrypted_function_args":null}}`
+	const completed = `{"type":"response.output_item.done","item":{"type":"function_call","namespace":"collaboration-optimize","name":"spawn_agent","arguments":"{\"message\":\"readable test task\"}","call_id":"task","encrypted_content":null}}`
+	if ojson.GetBytes(turn.Restore([]byte(opened), true), "item.encrypted_function_args").Raw != "null" {
+		t.Fatal("marked unfinished call")
+	}
+	if ojson.GetBytes(turn.Restore([]byte(completed), true), "item.encrypted_function_args").Raw != "[]" {
+		t.Fatal("missing plaintext marker on completed task")
+	}
+	protected := strings.Replace(opened, `"encrypted_function_args":null`, `"encrypted_function_args":["message"]`, 1)
+	turn.Restore([]byte(protected), true)
+	turn.Restore([]byte(opened), true)
+	if ojson.GetBytes(turn.Restore([]byte(completed), true), "item.encrypted_function_args").Raw != `["message"]` {
+		t.Fatal("lost explicit encrypted marker")
 	}
 }
