@@ -23,7 +23,7 @@ import (
 )
 
 func TestSIWCProtectedCollaborationRoundTrip(t *testing.T) {
-	const task = `{"type":"agent_message","author":"/root","recipient":"/root/a","content":[{"type":"input_text","text":"NEW_TASK"},{"type":"encrypted_content","encrypted_content":"sealed-test-task"}]}`
+	const task = `{"type":"agent_message","author":"/root","recipient":"/root/a","content":[{"type":"input_text","text":"Message Type: NEW_TASK\nTask name: /root/a\nSender: /root\nPayload:\n"},{"type":"encrypted_content","encrypted_content":"sealed-test-task"}]}`
 	const tools = `[{"type":"namespace","name":"collaboration","tools":[{"type":"function","name":"spawn_agent","parameters":{"type":"object","properties":{"message":{"type":"string","encrypted":true}}}}]}]`
 	const denied = `{"error":{"code":"%s","message":"unsupported test input","param":"input","type":"invalid_request_error"}}`
 	const call = `{"type":"function_call","namespace":"collaboration-optimize","name":"spawn_agent","call_id":"c1","arguments":"{\"message\":\"sealed-reply\"}","encrypted_function_args":["message"]}`
@@ -42,8 +42,9 @@ func TestSIWCProtectedCollaborationRoundTrip(t *testing.T) {
 					return
 				}
 				data := ojson.ParseBytes(raw)
-				if data.Get("input.185").Raw != task || len(data.Get("input").Array()) != 186 || !data.Get("tools.0.tools.0.parameters.properties.message.encrypted").Bool() || data.Get("tools.0.name").String() != "collaboration-optimize" {
-					t.Errorf("history or declaration changed: count=%d, protected=%t, declaration=%s", len(data.Get("input").Array()), data.Get("input.185").Raw == task, data.Get("tools.0.tools.0.parameters.properties.message.encrypted").Raw)
+				agent := data.Get("input.185")
+				if agent.Get("type").String() != "message" || agent.Get("role").String() != "user" || agent.Get("content").Raw != ojson.Get(task, "content").Raw || len(data.Get("input").Array()) != 186 || !data.Get("tools.0.tools.0.parameters.properties.message.encrypted").Bool() || data.Get("tools.0.name").String() != "collaboration-optimize" {
+					t.Errorf("history or declaration changed: count=%d, protected=%t, declaration=%s", len(data.Get("input").Array()), agent.Get("content").Raw == ojson.Get(task, "content").Raw, data.Get("tools.0.tools.0.parameters.properties.message.encrypted").Raw)
 				}
 				if mode == "subscription_sharing_unsupported_capability" || mode == "invalid_encrypted_content" {
 					w.Header().Set("Content-Type", "application/json")

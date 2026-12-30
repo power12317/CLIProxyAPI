@@ -107,7 +107,7 @@ func TestSIWCAgentTransport(t *testing.T) {
 				return <-captured
 			}
 			body := run(siwcAgentRequest)
-			if ojson.GetBytes(body, "input.0.role").String() != "user" || ojson.GetBytes(body, "input.0.content.0.text").String() != "override-task-body" || ojson.GetBytes(body, "input.1").Raw != siwcProtectedItem || ojson.GetBytes(body, "input.2.tools.0.name").String() != "collaboration-optimize" || !ojson.GetBytes(body, "input.2.tools.0.tools.0.parameters.properties.message.encrypted").Bool() {
+			if ojson.GetBytes(body, "input.0.role").String() != "user" || ojson.GetBytes(body, "input.0.content.0.text").String() != "override-task-body" || ojson.GetBytes(body, "input.1.type").String() != "message" || ojson.GetBytes(body, "input.1.role").String() != "user" || ojson.GetBytes(body, "input.1.content.1").Raw != ojson.Get(siwcProtectedItem, "content.1").Raw || ojson.GetBytes(body, "input.2.tools.0.name").String() != "collaboration-optimize" || !ojson.GetBytes(body, "input.2.tools.0.tools.0.parameters.properties.message.encrypted").Bool() {
 				t.Fatalf("bad upstream payload %s", body)
 			}
 			if ws {

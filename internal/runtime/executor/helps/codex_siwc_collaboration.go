@@ -78,8 +78,8 @@ func PrepareCodexCollaboration(doc *ojson.Doc, items []ojson.Result, ctx context
 	return items, turn.MappedTools != 0, turn, nil
 }
 
-// Only fully textual messages can be converted to ordinary user messages.
-// Keep a protected item intact, including its routing metadata and part order.
+// SIWC needs a user message envelope even when the task is protected.
+// Keep encrypted parts in place and never relabel their contents as text.
 func (s *SIWCCollaboration) adaptSIWCMessage(doc *ojson.Doc, item ojson.Result, path string) error {
 	content := item.Get("content")
 	parts := content.Array()
@@ -88,18 +88,18 @@ func (s *SIWCCollaboration) adaptSIWCMessage(doc *ojson.Doc, item ojson.Result, 
 	if sealed.Exists() && !protected {
 		return &SIWCAgentInputError{path + ".encrypted_content"}
 	}
-	if protected && !content.Exists() {
-		s.ProtectedInput = true
-		return nil
-	}
-	if !content.IsArray() || (len(parts) == 0 && !protected) {
+	if (content.Exists() && !content.IsArray()) || (len(parts) == 0 && !protected) {
 		return &SIWCAgentInputError{path + ".content"}
 	}
+	textIndex := -1
 	for i, part := range parts {
 		opaque := part.Get("encrypted_content")
 		switch part.Get("type").String() {
 		case "input_text":
 			if part.Get("text").Type == ojson.String && !opaque.Exists() {
+				if textIndex < 0 {
+					textIndex = i
+				}
 				continue
 			}
 		case "encrypted_content":
@@ -110,18 +110,29 @@ func (s *SIWCCollaboration) adaptSIWCMessage(doc *ojson.Doc, item ojson.Result, 
 		}
 		return &SIWCAgentInputError{fmt.Sprintf("%s.content.%d", path, i)}
 	}
-	if protected {
-		s.ProtectedInput = true
-		return nil
-	}
-	// Keep routing context as data, never as a system/developer role.
+	s.ProtectedInput = s.ProtectedInput || protected
+	// Codex already puts routing context in the cleartext header of a
+	// protected task. Do not duplicate it or modify the sealed parts.
 	author, recipient := item.Get("author").String(), item.Get("recipient").String()
-	if author != "" || recipient != "" {
+	var text string
+	if textIndex >= 0 {
+		text = parts[textIndex].Get("text").String()
+	}
+	hasRouting := protected && strings.Contains(text, "\nTask name: "+recipient+"\nSender: "+author+"\nPayload:\n")
+	if !hasRouting && (author != "" || recipient != "") {
 		envelope, err := json.Marshal(map[string]string{"author": author, "recipient": recipient})
 		if err != nil {
 			return err
 		}
-		if err = doc.Set(path+".content.0.text", "Agent message "+string(envelope)+"\n"+parts[0].Get("text").String()); err != nil {
+		prefix := "Agent message " + string(envelope)
+		if textIndex < 0 {
+			// Append routing data separately so a ciphertext-only message
+			// retains every original part at its original index.
+			err = doc.Set(path+".content."+strconv.Itoa(len(parts)), map[string]string{"type": "input_text", "text": prefix})
+		} else {
+			err = doc.Set(path+".content."+strconv.Itoa(textIndex)+".text", prefix+"\n"+text)
+		}
+		if err != nil {
 			return err
 		}
 	}
