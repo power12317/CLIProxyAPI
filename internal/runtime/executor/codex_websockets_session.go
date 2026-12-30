@@ -376,6 +376,20 @@ func (s *codexWebsocketSession) writeMessage(conn *websocket.Conn, msgType int, 
 	return w.Close()
 }
 
+// Prepare continuation references with the aliases of this live connection.
+// The mapping is immutable once bound; response state is still per turn.
+func (s *codexWebsocketSession) siwcContinuationTools() helps.SIWCToolSet {
+	if s == nil {
+		return helps.SIWCToolSet{}
+	}
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	if s.conn != nil && s.multiAgentV2OptimizedConn == s.conn {
+		return s.siwcTools
+	}
+	return helps.SIWCToolSet{}
+}
+
 // Snapshot the protocol per turn. A later overlapping create must not change
 // how an earlier response is interpreted. Never inherit across reconnection.
 func (s *codexWebsocketSession) bindSIWCCollaboration(conn *websocket.Conn, turn *helps.SIWCCollaboration) {

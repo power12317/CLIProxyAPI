@@ -15,7 +15,14 @@ import (
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
-const siwcCollaborationAlias = "collaboration-optimize"
+const siwcCollaborationAlias = "workers"
+const siwcPlaintextHint = "Provide the complete task or message as readable plaintext, including all required context. Do not encode, encrypt, or imitate encrypted strings."
+
+var siwcWorkerNames = [...]struct{ client, upstream string }{
+	{"spawn_agent", "create_worker"},
+	{"send_message", "deliver_message"},
+	{"followup_task", "assign_task"},
+}
 
 // SIWCCollaboration is owned by one response, never by a credential or a model.
 // Only the declared tool set may be inherited on the same live socket.
@@ -24,6 +31,7 @@ type SIWCCollaboration struct {
 	ProtectedInput bool
 	Inherit        bool
 	explicit       map[string]string
+	itemNames      map[string]string
 }
 
 // Namespace restoration also applies to encrypted tools. Only the subset
@@ -31,18 +39,107 @@ type SIWCCollaboration struct {
 type SIWCToolSet struct {
 	MappedTools uint8
 	PlainTools  uint8
+	namespace   string
+	suffix      string
+	shadowed    map[string]bool
+	encrypted   uint8
 }
 
 func siwcMessageTool(name string) uint8 {
-	switch name {
-	case "spawn_agent":
-		return 1
-	case "send_message":
-		return 2
-	case "followup_task":
-		return 4
+	for i, pair := range siwcWorkerNames {
+		if name == pair.client {
+			return 1 << i
+		}
 	}
 	return 0
+}
+
+func (set SIWCToolSet) upstreamNamespace() string {
+	if set.namespace != "" {
+		return set.namespace
+	}
+	return siwcCollaborationAlias
+}
+
+func (set SIWCToolSet) upstreamName(name string) string {
+	for _, pair := range siwcWorkerNames {
+		if name == pair.client {
+			return pair.upstream + set.suffix
+		}
+	}
+	return name
+}
+
+func (set SIWCToolSet) clientName(name string) string {
+	for _, pair := range siwcWorkerNames {
+		if name == pair.upstream+set.suffix {
+			return pair.client
+		}
+	}
+	return name
+}
+
+// Reserve both namespace and flattened spellings. Never claim a caller's
+// own workers namespace or a custom create_worker inside collaboration.
+func (set *SIWCToolSet) chooseAliases(doc *ojson.Doc, items []ojson.Result, groups []string) {
+	used := make(map[string]bool)
+	reserve := func(x ojson.Result) {
+		name := x.Get("name").String()
+		if ns := x.Get("namespace").String(); ns != "" {
+			used[ns] = true
+			if ns == "collaboration" {
+				used[name] = true
+			}
+		}
+		if short, ok := strings.CutPrefix(name, "collaboration__"); ok {
+			used[short] = true
+		}
+		if short, ok := strings.CutPrefix(name, "collaboration."); ok {
+			used[short] = true
+		}
+		if strings.HasPrefix(name, siwcCollaborationAlias) {
+			ns, _, _ := strings.Cut(name, "__")
+			ns, _, _ = strings.Cut(ns, ".")
+			used[ns] = true
+		}
+	}
+	scan := func(list ojson.Result) {
+		for _, tool := range list.Array() {
+			reserve(tool)
+		}
+	}
+	scan(doc.Get("tools"))
+	for _, item := range items {
+		switch item.Get("type").String() {
+		case "function_call":
+			reserve(item)
+		case "additional_tools", "tool_search_output":
+			scan(item.Get("tools"))
+		}
+	}
+	reserve(doc.Get("tool_choice"))
+	scan(doc.Get("tool_choice.tools"))
+	for i := 2; used[set.upstreamNamespace()]; i++ {
+		set.namespace = siwcCollaborationAlias + "_" + strconv.Itoa(i)
+	}
+	for _, group := range groups {
+		for _, t := range doc.Get(group + ".tools").Array() {
+			used[t.Get("name").String()] = true
+		}
+	}
+	for i := 2; ; i++ {
+		conflict := false
+		for _, pair := range siwcWorkerNames {
+			if used[pair.upstream+set.suffix] {
+				conflict = true
+				break
+			}
+		}
+		if !conflict {
+			return
+		}
+		set.suffix = "_" + strconv.Itoa(i)
+	}
 }
 
 type SIWCAgentInputError struct{ field string }
@@ -55,7 +152,7 @@ func (*SIWCAgentInputError) StatusCode() int       { return http.StatusBadReques
 
 // PrepareCodexCollaboration uses the resolved route, not the credential's stored
 // preference. The normal Codex and worker paths retain their original protocol.
-func PrepareCodexCollaboration(doc *ojson.Doc, items []ojson.Result, ctx context.Context, headers http.Header, cfg *config.Config, auth *cliproxyauth.Auth, compat, siwc bool) ([]ojson.Result, bool, *SIWCCollaboration, error) {
+func PrepareCodexCollaboration(doc *ojson.Doc, items []ojson.Result, ctx context.Context, headers http.Header, cfg *config.Config, auth *cliproxyauth.Auth, compat, siwc bool, previous ...SIWCToolSet) ([]ojson.Result, bool, *SIWCCollaboration, error) {
 	if !siwc {
 		items, optimized := OptimizeCodexMultiAgentV2RequestForAuthDocWithItems(doc, items, ctx, headers, cfg, auth, compat)
 		return items, optimized, nil, nil
@@ -68,7 +165,7 @@ func PrepareCodexCollaboration(doc *ojson.Doc, items []ojson.Result, ctx context
 		items = doc.Get("input").Array()
 	}
 	turn := &SIWCCollaboration{}
-	changed, err := turn.prepare(doc, items)
+	changed, err := turn.prepare(doc, items, previous...)
 	if err != nil {
 		return nil, false, nil, err
 	}
@@ -178,10 +275,10 @@ func validSIWCArgumentFlags(flags ojson.Result) bool {
 	return true
 }
 
-func siwcToolSet(tools ojson.Result) SIWCToolSet {
+func (mapping SIWCToolSet) declaredTools(tools ojson.Result) SIWCToolSet {
 	var set SIWCToolSet
 	for _, tool := range tools.Array() {
-		bit := siwcMessageTool(tool.Get("name").String())
+		bit := siwcMessageTool(mapping.clientName(tool.Get("name").String()))
 		message := tool.Get("parameters.properties.message")
 		if bit == 0 || tool.Get("type").String() != "function" || message.Get("type").String() != "string" {
 			continue
@@ -207,7 +304,7 @@ func (set *SIWCToolSet) merge(other SIWCToolSet) {
 	set.PlainTools = set.MappedTools &^ protected
 }
 
-func (s *SIWCCollaboration) prepare(doc *ojson.Doc, items []ojson.Result) (bool, error) {
+func (s *SIWCCollaboration) prepare(doc *ojson.Doc, items []ojson.Result, previous ...SIWCToolSet) (bool, error) {
 	if doc.Get("multi_agent").Exists() {
 		if err := doc.Delete("multi_agent"); err != nil {
 			return false, err
@@ -215,6 +312,7 @@ func (s *SIWCCollaboration) prepare(doc *ojson.Doc, items []ojson.Result) (bool,
 	}
 	declared := doc.Get("tools").IsArray()
 	var namespaces []string
+	eligible := false
 	var flatNames map[string]bool
 	collect := func(tools ojson.Result, base string) {
 		for i, tool := range tools.Array() {
@@ -227,6 +325,12 @@ func (s *SIWCCollaboration) prepare(doc *ojson.Doc, items []ojson.Result) (bool,
 			}
 			if tool.Get("type").String() == "namespace" && name == "collaboration" {
 				namespaces = append(namespaces, base+"."+strconv.Itoa(i))
+				for _, fn := range tool.Get("tools").Array() {
+					if fn.Get("type").String() == "function" && siwcMessageTool(fn.Get("name").String()) != 0 && fn.Get("parameters.properties.message.type").String() == "string" {
+						eligible = true
+						break
+					}
+				}
 			}
 		}
 	}
@@ -251,32 +355,52 @@ func (s *SIWCCollaboration) prepare(doc *ojson.Doc, items []ojson.Result) (bool,
 		}
 	}
 	s.Inherit = !declared && doc.Get("previous_response_id").String() != ""
-	if len(namespaces) == 0 && !s.Inherit {
+	if !eligible && !s.Inherit {
 		return changed, nil
 	}
-	if HasCodexMultiAgentV2NamespaceConflictDocWithItems(doc, items) {
-		return false, &SIWCAgentInputError{"tools.collaboration-optimize"}
+	if s.Inherit && len(previous) > 0 {
+		if previous[0].MappedTools == 0 {
+			return changed, nil
+		}
+		s.namespace, s.suffix, s.shadowed = previous[0].namespace, previous[0].suffix, previous[0].shadowed
+	} else {
+		s.shadowed = flatNames
+		s.chooseAliases(doc, items, namespaces)
 	}
 	for _, path := range namespaces {
-		// SIWC accepts client-side collaboration, but rejects encrypted
-		// task parts in user messages. Request plaintext at the producer.
-		for i, tool := range doc.Get(path + ".tools").Array() {
-			if tool.Get("type").String() != "function" || siwcMessageTool(tool.Get("name").String()) == 0 {
+		tools := doc.Get(path + ".tools")
+		for i, tool := range tools.Array() {
+			name := tool.Get("name").String()
+			if tool.Get("type").String() != "function" || siwcMessageTool(name) == 0 {
 				continue
 			}
+			base := path + ".tools." + strconv.Itoa(i)
+			if err := doc.Set(base+".name", s.upstreamName(name)); err != nil {
+				return false, err
+			}
 			message := tool.Get("parameters.properties.message")
-			if message.Get("type").String() == "string" && message.Get("encrypted").Bool() {
-				if err := doc.Delete(fmt.Sprintf("%s.tools.%d.parameters.properties.message.encrypted", path, i)); err != nil {
+			if message.Get("type").String() != "string" {
+				continue
+			}
+			param := base + ".parameters.properties.message"
+			if message.Get("encrypted").Bool() {
+				s.encrypted |= siwcMessageTool(name)
+				if err := doc.Delete(param + ".encrypted"); err != nil {
+					return false, err
+				}
+			}
+			description := message.Get("description").String()
+			if !strings.Contains(description, siwcPlaintextHint) {
+				if description != "" {
+					description += "\n"
+				}
+				if err := doc.Set(param+".description", description+siwcPlaintextHint); err != nil {
 					return false, err
 				}
 			}
 		}
-		set := siwcToolSet(doc.Get(path + ".tools"))
-		if set.MappedTools == 0 {
-			continue
-		}
-		s.merge(set)
-		if err := doc.Set(path+".name", siwcCollaborationAlias); err != nil {
+		s.merge(s.declaredTools(doc.Get(path + ".tools")))
+		if err := doc.Set(path+".name", s.upstreamNamespace()); err != nil {
 			return false, err
 		}
 		changed = true
@@ -285,32 +409,35 @@ func (s *SIWCCollaboration) prepare(doc *ojson.Doc, items []ojson.Result) (bool,
 		return changed, nil
 	}
 	for i, item := range items {
-		if item.Get("type").String() != "function_call" || (flatNames[item.Get("name").String()] && item.Get("namespace").String() != "collaboration") {
+		if item.Get("type").String() != "function_call" {
 			continue
 		}
 		path := "input." + strconv.Itoa(i)
-		if name := rewriteSIWCReference(doc, path+".", item, "collaboration", siwcCollaborationAlias); name != "" {
+		if name := s.rewriteReference(doc, path+".", item, false); name != "" {
 			if siwcMessageTool(name) != 0 && !s.checkArgumentFlags(item) {
 				return false, &SIWCAgentInputError{path + ".encrypted_function_args"}
 			}
 			changed = true
 		}
 	}
-	rewriteSIWCChoice(doc, "tool_choice", "collaboration", siwcCollaborationAlias, flatNames)
+	s.rewriteChoice(doc, "tool_choice", false)
 	return changed, nil
 }
 
-func rewriteSIWCChoice(doc *ojson.Doc, path, from, to string, flatNames map[string]bool) {
+func (s *SIWCCollaboration) rewriteChoice(doc *ojson.Doc, path string, restore bool) {
 	choice := doc.Get(path)
 	if !choice.IsObject() {
 		return
 	}
 	rename := func(base string, ref ojson.Result) {
-		name := ref.Get("name").String()
-		if ref.Get("type").String() == "namespace" && name == from {
+		from, to := "collaboration", s.upstreamNamespace()
+		if restore {
+			from, to = to, from
+		}
+		if ref.Get("type").String() == "namespace" && ref.Get("name").String() == from {
 			_ = doc.Set(base+"name", to)
-		} else if !flatNames[name] || ref.Get("namespace").String() == from {
-			rewriteSIWCReference(doc, base, ref, from, to)
+		} else {
+			s.rewriteReference(doc, base, ref, restore)
 		}
 	}
 	rename(path+".", choice)
@@ -319,25 +446,37 @@ func rewriteSIWCChoice(doc *ojson.Doc, path, from, to string, flatNames map[stri
 	}
 }
 
-// Flat name encodings occur on compatible upstreams. Do not change ordinary
-// unqualified functions named spawn_agent or inspect arbitrary tool arguments.
-func rewriteSIWCReference(doc *ojson.Doc, path string, item ojson.Result, from, to string) string {
+// Only rewrite structured identifiers. User text, arguments, call IDs and
+// output payloads may independently contain either spelling.
+func (s *SIWCCollaboration) rewriteReference(doc *ojson.Doc, path string, item ojson.Result, restore bool) string {
+	from, to := "collaboration", s.upstreamNamespace()
+	if restore {
+		from, to = to, from
+	}
 	name, ns := item.Get("name").String(), item.Get("namespace").String()
-	if ns == from {
-		_ = doc.Set(path+"namespace", to)
-		return name
-	}
-	if ns != "" && ns != "functions" {
-		return ""
-	}
-	for _, sep := range []string{"__", "."} {
-		if short, ok := strings.CutPrefix(name, from+sep); ok && short != "" {
-			_ = doc.Set(path+"namespace", to)
-			_ = doc.Set(path+"name", short)
-			return short
+	if ns != from {
+		if (ns != "" && ns != "functions") || (!restore && s.shadowed[name]) {
+			return ""
+		}
+		switch {
+		case strings.HasPrefix(name, from+"__"):
+			name = strings.TrimPrefix(name, from+"__")
+		case strings.HasPrefix(name, from+"."):
+			name = strings.TrimPrefix(name, from+".")
+		default:
+			return ""
 		}
 	}
-	return ""
+	_ = doc.Set(path+"namespace", to)
+	mapped := s.upstreamName(name)
+	if restore {
+		mapped = s.clientName(name)
+		name = mapped
+	}
+	if mapped != item.Get("name").String() {
+		_ = doc.Set(path+"name", mapped)
+	}
+	return name
 }
 
 // A declaration alone is insufficient on partial events or when the
@@ -365,6 +504,26 @@ func siwcReadableArguments(item ojson.Result) bool {
 	return true
 }
 
+// Some argument events repeat the function name without the namespace.
+// Only restore those names when the corresponding item established the mapping.
+func (s *SIWCCollaboration) restoreEventReference(doc *ojson.Doc, path string, item ojson.Result, id string) string {
+	name := s.rewriteReference(doc, path, item, true)
+	if id == "" {
+		return name
+	}
+	if name != "" && siwcMessageTool(name)&s.MappedTools != 0 {
+		if s.itemNames == nil {
+			s.itemNames = make(map[string]string)
+		}
+		s.itemNames[strings.Clone(id)] = strings.Clone(name)
+	} else if original, ok := s.itemNames[id]; ok && item.Get("namespace").String() == "" && item.Get("name").String() == s.upstreamName(original) {
+		_ = doc.Set(path+"name", original)
+		_ = doc.Set(path+"namespace", "collaboration")
+		return original
+	}
+	return name
+}
+
 // Restore is called sequentially on stream events and on the terminal response.
 // Preserve any explicit encrypted parameter list, even when a later copy of the
 // same call omits the field. Never infer plaintext for unrelated calls.
@@ -372,7 +531,7 @@ func (s *SIWCCollaboration) Restore(payload []byte, optimized bool) []byte {
 	if s == nil {
 		return RestoreCodexMultiAgentV2Response(payload, optimized)
 	}
-	if s.MappedTools == 0 || !bytes.Contains(payload, []byte(siwcCollaborationAlias)) {
+	if s.MappedTools == 0 || (!bytes.Contains(payload, []byte(s.upstreamNamespace())) && (len(s.itemNames) == 0 || !bytes.Contains(payload, []byte(`"name"`)))) {
 		return payload
 	}
 	doc := ojson.NewDoc(payload)
@@ -380,7 +539,7 @@ func (s *SIWCCollaboration) Restore(payload []byte, optimized bool) []byte {
 		if item.Get("type").String() != "function_call" {
 			return
 		}
-		name := rewriteSIWCReference(doc, path, item, siwcCollaborationAlias, "collaboration")
+		name := s.restoreEventReference(doc, path, item, item.Get("id").String())
 		if siwcMessageTool(name)&s.MappedTools == 0 {
 			return
 		}
@@ -414,20 +573,50 @@ func (s *SIWCCollaboration) Restore(payload []byte, optimized bool) []byte {
 	case "function_call":
 		restore("", ojson.ParseBytes(payload))
 	case "response.function_call_arguments.delta", "response.function_call_arguments.done":
-		rewriteSIWCReference(doc, "", ojson.ParseBytes(payload), siwcCollaborationAlias, "collaboration")
+		s.restoreEventReference(doc, "", ojson.ParseBytes(payload), doc.Get("item_id").String())
 	}
 	for _, prefix := range []string{"", "response."} {
 		for i, item := range doc.Get(prefix + "output").Array() {
 			restore(prefix+"output."+strconv.Itoa(i)+".", item)
 		}
-		for i, tool := range doc.Get(prefix + "tools").Array() {
-			if tool.Get("type").String() == "namespace" && tool.Get("name").String() == siwcCollaborationAlias {
-				_ = doc.Set(prefix+"tools."+strconv.Itoa(i)+".name", "collaboration")
+		s.restoreTools(doc, prefix+"tools")
+		for i, item := range doc.Get(prefix + "input").Array() {
+			path := prefix + "input." + strconv.Itoa(i)
+			switch item.Get("type").String() {
+			case "additional_tools":
+				s.restoreTools(doc, path+".tools")
+			case "function_call":
+				s.rewriteReference(doc, path+".", item, true)
 			}
 		}
-		rewriteSIWCChoice(doc, prefix+"tool_choice", siwcCollaborationAlias, "collaboration", nil)
+		s.rewriteChoice(doc, prefix+"tool_choice", true)
 	}
 	return doc.Bytes()
+}
+
+func (s *SIWCCollaboration) restoreTools(doc *ojson.Doc, toolsPath string) {
+	for i, tool := range doc.Get(toolsPath).Array() {
+		if tool.Get("type").String() == "namespace" && tool.Get("name").String() == s.upstreamNamespace() {
+			base := toolsPath + "." + strconv.Itoa(i)
+			_ = doc.Set(base+".name", "collaboration")
+			for j, fn := range tool.Get("tools").Array() {
+				name := fn.Get("name").String()
+				if original := s.clientName(name); original != name {
+					path := base + ".tools." + strconv.Itoa(j)
+					_ = doc.Set(path+".name", original)
+					if s.encrypted&siwcMessageTool(original) != 0 {
+						_ = doc.Set(path+".parameters.properties.message.encrypted", true)
+					}
+					key := path + ".parameters.properties.message.description"
+					if desc := doc.Get(key).String(); desc == siwcPlaintextHint {
+						_ = doc.Delete(key)
+					} else if orig, ok := strings.CutSuffix(desc, "\n"+siwcPlaintextHint); ok {
+						_ = doc.Set(key, orig)
+					}
+				}
+			}
+		}
+	}
 }
 
 // ConfirmTools only reads the finalized payload. User filters can remove a
@@ -439,8 +628,8 @@ func (s *SIWCCollaboration) ConfirmTools(doc *ojson.Doc) {
 	var final SIWCToolSet
 	scan := func(tools ojson.Result) {
 		for _, group := range tools.Array() {
-			if group.Get("name").String() == siwcCollaborationAlias && group.Get("type").String() == "namespace" {
-				final.merge(siwcToolSet(group.Get("tools")))
+			if group.Get("name").String() == s.upstreamNamespace() && group.Get("type").String() == "namespace" {
+				final.merge(s.declaredTools(group.Get("tools")))
 			}
 		}
 	}

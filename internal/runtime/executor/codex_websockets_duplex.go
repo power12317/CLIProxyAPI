@@ -773,7 +773,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					steerSIWC := codexUseSIWCForRequest(ctx, auth, steerHeaders)
 					if steerSIWC {
 						thinking.StripConfigurationUpdatesDoc(steerDoc)
-						if _, _, _, errAgent := helps.PrepareCodexCollaboration(steerDoc, nil, streamCtx, steerHeaders, e.cfg, auth, false, true); errAgent != nil {
+						if _, _, _, errAgent := helps.PrepareCodexCollaboration(steerDoc, nil, streamCtx, steerHeaders, e.cfg, auth, false, true, sess.siwcContinuationTools()); errAgent != nil {
 							if !emitDuplexError(http.StatusBadRequest, "invalid_request_error", "", "input", errAgent.Error(), strings.Clone(steerDoc.Get("event_id").String())) {
 								return
 							}
