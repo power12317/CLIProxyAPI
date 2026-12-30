@@ -21,7 +21,7 @@ import (
 
 const siwcProtectedItem = `{"type":"agent_message","author":"/root","recipient":"/root/worker","content":[{"type":"input_text","text":"NEW_TASK"},{"type":"encrypted_content","encrypted_content":"sealed-task"}]}`
 const siwcAgentRequest = `{"model":"gpt-6.3-astra","input":[{"type":"agent_message","author":"/root","recipient":"/root/a","content":[{"type":"input_text","text":"task-body"}]},` + siwcProtectedItem + `,{"type":"additional_tools","tools":[{"type":"namespace","name":"collaboration","tools":[{"type":"function","name":"spawn_agent","parameters":{"type":"object","properties":{"message":{"type":"string","encrypted":true}}}}]}]}]}`
-const siwcAgentResponse = `{"id":"resp_1","object":"response","status":"completed","output":[{"type":"function_call","name":"spawn_agent","namespace":"collaboration-optimize","arguments":"{}","call_id":"reply"}]}`
+const siwcAgentResponse = `{"id":"resp_1","object":"response","status":"completed","output":[{"type":"function_call","name":"spawn_agent","namespace":"collaboration-optimize","arguments":"{\"message\":\"readable test task\"}","call_id":"reply"}]}`
 
 func TestSIWCAgentTransport(t *testing.T) {
 	for _, mode := range []string{"http", "http-stream", "compact", "ws", "ws-stream"} {
@@ -101,13 +101,13 @@ func TestSIWCAgentTransport(t *testing.T) {
 					}
 					result = r.Payload
 				}
-				if strings.Contains(string(result), "collaboration-optimize") || strings.Contains(string(result), `"encrypted_function_args"`) || !strings.Contains(string(result), `"namespace":"collaboration"`) {
-					t.Fatalf("wrong protected tool: %s", result)
+				if strings.Contains(string(result), "collaboration-optimize") || !strings.Contains(string(result), `"encrypted_function_args":[]`) || !strings.Contains(string(result), `"namespace":"collaboration"`) {
+					t.Fatalf("missing plaintext marker: %s", result)
 				}
 				return <-captured
 			}
 			body := run(siwcAgentRequest)
-			if ojson.GetBytes(body, "input.0.role").String() != "user" || ojson.GetBytes(body, "input.0.content.0.text").String() != "override-task-body" || ojson.GetBytes(body, "input.1.type").String() != "message" || ojson.GetBytes(body, "input.1.role").String() != "user" || ojson.GetBytes(body, "input.1.content.1").Raw != ojson.Get(siwcProtectedItem, "content.1").Raw || ojson.GetBytes(body, "input.2.tools.0.name").String() != "collaboration-optimize" || !ojson.GetBytes(body, "input.2.tools.0.tools.0.parameters.properties.message.encrypted").Bool() {
+			if ojson.GetBytes(body, "input.0.role").String() != "user" || ojson.GetBytes(body, "input.0.content.0.text").String() != "override-task-body" || ojson.GetBytes(body, "input.1.type").String() != "message" || ojson.GetBytes(body, "input.1.role").String() != "user" || ojson.GetBytes(body, "input.1.content.1").Raw != ojson.Get(siwcProtectedItem, "content.1").Raw || ojson.GetBytes(body, "input.2.tools.0.name").String() != "collaboration-optimize" || ojson.GetBytes(body, "input.2.tools.0.tools.0.parameters.properties.message.encrypted").Exists() {
 				t.Fatalf("bad upstream payload %s", body)
 			}
 			if ws {
