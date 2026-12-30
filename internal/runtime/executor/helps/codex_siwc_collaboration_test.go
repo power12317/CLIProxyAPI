@@ -59,7 +59,7 @@ func TestSIWCCollaborationRequest(t *testing.T) {
 	}
 }
 
-func TestSIWCOpaqueHistoryIsForwarded(t *testing.T) {
+func TestSIWCProtectedHistoryUsesMessageEnvelope(t *testing.T) {
 	const sealed = `{"id":"amsg_1","type":"agent_message","author":"/root","recipient":"/root/worker","internal_chat_message_metadata_passthrough":{"keep":true},"content":[{"type":"input_text","text":"NEW_TASK"},{"type":"encrypted_content","encrypted_content":"sealed-task"}]}`
 	const call = `{"type":"function_call","namespace":"collaboration","name":"spawn_agent","call_id":"original","encrypted_function_args":["message"],"arguments":"opaque","encrypted_content":"sealed-call"}`
 	for _, tools := range []string{"[]", siwcTestTools} {
@@ -68,8 +68,16 @@ func TestSIWCOpaqueHistoryIsForwarded(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if doc.Get("input.185").Raw != sealed || doc.Get("input.186.role").String() != "user" || len(doc.Get("input").Array()) != 187 {
+		got := doc.Get("input.185")
+		if got.Get("type").String() != "message" || got.Get("role").String() != "user" || got.Get("content.1").Raw != ojson.Get(sealed, "content.1").Raw ||
+			!strings.HasSuffix(got.Get("content.0.text").String(), "NEW_TASK") || !strings.Contains(got.Get("content.0.text").String(), "/root/worker") ||
+			doc.Get("input.186.role").String() != "user" || len(doc.Get("input").Array()) != 187 {
 			t.Fatal("lost mixed history")
+		}
+		for _, field := range []string{"author", "recipient", "id", "internal_chat_message_metadata_passthrough"} {
+			if got.Get(field).Exists() {
+				t.Fatalf("leaked agent-only field %s", field)
+			}
 		}
 		want := call
 		if tools != "[]" {
@@ -212,5 +220,58 @@ func TestSIWCProtectedAndPlainTools(t *testing.T) {
 	state.ConfirmTools(doc)
 	if state.PlainTools != 4 || doc.String() != before {
 		t.Fatal("final payload policy not respected")
+	}
+}
+
+func TestSIWCProtectedMessageShapes(t *testing.T) {
+	for _, item := range []string{
+		`{"type":"agent_message","author":"/root","recipient":"/root/w","content":[{"type":"input_text","text":"Message Type: NEW_TASK\nTask name: /root/w\nSender: /root\nPayload:\n"},{"type":"encrypted_content","encrypted_content":"task"}]}`,
+		`{"type":"agent_message","content":[{"type":"encrypted_content","encrypted_content":"first"},{"type":"input_text","text":"between"},{"type":"encrypted_content","encrypted_content":"second"}]}`,
+		`{"type":"agent_message","content":[{"type":"encrypted_content","encrypted_content":"only"}]}`,
+		`{"type":"agent_message","encrypted_content":"top"}`,
+	} {
+		body := `{"input":[` + item + `]}`
+		for _, siwc := range []bool{false, true} {
+			doc := ojson.NewDocString(body)
+			_, _, turn, err := PrepareCodexCollaboration(doc, nil, context.Background(), nil, &config.Config{}, nil, false, siwc)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !siwc {
+				if doc.String() != body {
+					t.Fatal("ordinary OAuth message changed")
+				}
+				continue
+			}
+			got := doc.Get("input.0")
+			if !turn.ProtectedInput || got.Get("type").String() != "message" || got.Get("role").String() != "user" || got.Get("content").Raw != ojson.Get(item, "content").Raw || got.Get("encrypted_content").Raw != ojson.Get(item, "encrypted_content").Raw {
+				t.Fatalf("wrong protected envelope: %s", got.Raw)
+			}
+		}
+	}
+}
+
+func TestSIWCProtectedRoutingWithoutHeader(t *testing.T) {
+	for _, content := range []string{
+		`"content":[{"type":"encrypted_content","encrypted_content":"only"}]`,
+		`"encrypted_content":"top"`,
+	} {
+		doc := ojson.NewDocString(`{"input":[{"type":"agent_message","author":"/root/a","recipient":"/root",` + content + `}]}`)
+		_, _, turn, err := PrepareCodexCollaboration(doc, nil, context.Background(), nil, &config.Config{}, nil, false, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := doc.Get("input.0")
+		parts := got.Get("content").Array()
+		if !turn.ProtectedInput || got.Get("type").String() != "message" || got.Get("role").String() != "user" || len(parts) == 0 {
+			t.Fatal("missing protected message or routing")
+		}
+		last := parts[len(parts)-1]
+		if last.Get("type").String() != "input_text" || !strings.Contains(last.Get("text").String(), "/root/a") {
+			t.Fatal("lost sender")
+		}
+		if got.Get("encrypted_content").String() != "top" && (parts[0].Get("type").String() != "encrypted_content" || parts[0].Get("encrypted_content").String() != "only" || parts[0].Get("text").Exists()) {
+			t.Fatal("rewrote sealed task")
+		}
 	}
 }
