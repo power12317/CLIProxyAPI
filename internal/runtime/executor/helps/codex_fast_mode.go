@@ -5,6 +5,8 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog"
 )
 
 func codexFastModeTier(cfg *config.Config) (string, bool) {
@@ -23,24 +25,17 @@ func codexFastModeTier(cfg *config.Config) (string, bool) {
 	}
 }
 
-// ApplyCodexFastMode applies an explicit operator override after translation and
-// payload rules. Auto adds no override and never restores client fields.
+// ApplyCodexFastMode applies the same override to a translated byte payload.
 func ApplyCodexFastMode(body []byte, cfg *config.Config) []byte {
 	tier, override := codexFastModeTier(cfg)
 	if !override {
 		return body
 	}
-	var updated []byte
-	var err error
-	if tier == "default" {
-		updated, err = ojson.DeleteBytes(body, "service_tier")
-	} else {
-		updated, err = ojson.SetBytes(body, "service_tier", tier)
-	}
-	if err != nil {
+	doc := ojson.NewDoc(body)
+	if err := applyCodexTier(doc, tier); err != nil {
 		return body
 	}
-	return updated
+	return doc.Bytes()
 }
 
 // SetCodexFastMode records the operator-selected request tier for monitoring.
@@ -63,9 +58,28 @@ func ApplyCodexFastModeDoc(doc *ojson.Doc, cfg *config.Config) {
 	if !override {
 		return
 	}
+	_ = applyCodexTier(doc, tier)
+}
+
+// Only explicit speed overrides consult the catalog. The model has already
+// been resolved to the upstream slug. Never upgrade fast to ultrafast.
+func applyCodexTier(doc *ojson.Doc, tier string) error {
 	if tier == "default" {
-		_ = doc.Delete("service_tier")
-	} else {
-		_ = doc.Set("service_tier", tier)
+		return doc.Delete("service_tier")
 	}
+	supported := registry.CodexClientModelServiceTiers(doc.Get("model").String())
+	if speed := codexSupportedSpeed(tier, supported); speed != "" {
+		return doc.Set("service_tier", speed)
+	}
+	return doc.Delete("service_tier")
+}
+
+func codexSupportedSpeed(tier string, supported modelcatalog.CodexServiceTiers) string {
+	if tier == "ultrafast" && supported.Ultrafast {
+		return "ultrafast"
+	}
+	if supported.Priority {
+		return "priority"
+	}
+	return ""
 }

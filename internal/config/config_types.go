@@ -242,7 +242,8 @@ type CodexHeaderDefaults struct {
 	UserAgent    string `yaml:"user-agent" json:"user-agent"`
 	BetaFeatures string `yaml:"beta-features" json:"beta-features"`
 	// FastMode optionally overrides the service_tier in Codex request bodies.
-	// Empty or auto preserves existing behavior; default removes the field.
+	// Empty or auto preserves client behavior. Default removes the field.
+	// Forced speeds fall back through advertised tiers: ultrafast, priority, omitted.
 	FastMode string `yaml:"fast-mode,omitempty" json:"fast-mode,omitempty"`
 }
 

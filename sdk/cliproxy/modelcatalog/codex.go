@@ -13,10 +13,42 @@ import (
 // CodexClientModels is an immutable index of one Codex client catalog.
 // Its zero value provides no defaults.
 type CodexClientModels struct {
-	responsesLite  map[string]bool
-	thinkingLevels map[string][]string
-	effortUpdates  map[string]bool
-	persistent     map[string]CodexPersistentTemplate
+	responsesLite map[string]bool
+	capabilities  map[string]codexModelCapabilities
+	effortUpdates map[string]bool
+	persistent    map[string]CodexPersistentTemplate
+}
+
+type codexModelCapabilities struct {
+	thinkingLevels []string
+	serviceTiers   CodexServiceTiers
+}
+
+// CodexServiceTiers lists the optional speed tiers advertised for a model.
+type CodexServiceTiers struct {
+	Priority  bool
+	Ultrafast bool
+}
+
+func codexServiceTiers(model map[string]any) CodexServiceTiers {
+	var tiers CodexServiceTiers
+	entries, _ := model["service_tiers"].([]any)
+	for _, raw := range entries {
+		entry, _ := raw.(map[string]any)
+		id, _ := entry["id"].(string)
+		switch strings.ToLower(strings.TrimSpace(id)) {
+		case "priority", "fast":
+			tiers.Priority = true
+		case "ultrafast":
+			tiers.Ultrafast = true
+		}
+	}
+	return tiers
+}
+
+// ServiceTiers returns the model's advertised tiers, or none for an unknown slug.
+func (c CodexClientModels) ServiceTiers(slug string) CodexServiceTiers {
+	return c.capabilities[strings.ToLower(strings.TrimSpace(slug))].serviceTiers
 }
 
 // ParseCodexClientModels validates the client templates and indexes their capabilities.
@@ -31,10 +63,10 @@ func ParseCodexClientModels(data []byte) (CodexClientModels, error) {
 		return CodexClientModels{}, fmt.Errorf("Codex client model catalog has no models")
 	}
 	index := CodexClientModels{
-		responsesLite:  make(map[string]bool, len(payload.Models)),
-		thinkingLevels: make(map[string][]string, len(payload.Models)),
-		effortUpdates:  make(map[string]bool, len(payload.Models)),
-		persistent:     make(map[string]CodexPersistentTemplate),
+		responsesLite: make(map[string]bool, len(payload.Models)),
+		capabilities:  make(map[string]codexModelCapabilities, len(payload.Models)),
+		effortUpdates: make(map[string]bool, len(payload.Models)),
+		persistent:    make(map[string]CodexPersistentTemplate),
 	}
 	for i, model := range payload.Models {
 		slug, err := requiredCodexClientModelString(model, "slug")
@@ -56,7 +88,10 @@ func ParseCodexClientModels(data []byte) (CodexClientModels, error) {
 		}
 		index.effortUpdates[slug] = supported
 		key := strings.ToLower(slug)
-		index.thinkingLevels[key] = levels
+		index.capabilities[key] = codexModelCapabilities{
+			thinkingLevels: levels,
+			serviceTiers:   codexServiceTiers(model),
+		}
 		if template, ok := codexPersistentTemplate(model); ok {
 			index.persistent[key] = template
 		}
@@ -124,7 +159,7 @@ func (c CodexClientModels) UsesResponsesLite(slug string) bool {
 
 // ThinkingLevels returns a private copy of the template's reasoning levels.
 func (c CodexClientModels) ThinkingLevels(slug string) []string {
-	return slices.Clone(c.thinkingLevels[strings.ToLower(strings.TrimSpace(slug))])
+	return slices.Clone(c.capabilities[strings.ToLower(strings.TrimSpace(slug))].thinkingLevels)
 }
 
 // CodexPersistentTemplate contains the prompts used for Responses SDK conversion.

@@ -843,8 +843,8 @@ func (e *CodexExecutor) prepareCodexOpenAIImageDoc(ctx context.Context, auth *cl
 	} else {
 		helps.NormalizeCodexServiceTierDoc(doc)
 	}
-	helps.ApplyCodexFastModeDoc(doc, e.cfg)
 	_ = doc.Set("model", mainModel)
+	helps.ApplyCodexFastModeDoc(doc, e.cfg)
 	_ = doc.Set("stream", true)
 	if e.runtime == nil {
 		for _, field := range []string{"previous_response_id", "prompt_cache_retention", "safety_identifier", "stream_options"} {

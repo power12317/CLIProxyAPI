@@ -186,8 +186,8 @@ func TestCodexRuntimeUsesFullCPARequestPipeline(t *testing.T) {
 							t.Errorf("filtered field was restored: %s", path)
 						}
 					}
-				} else if ojson.GetBytes(request.Request, "service_tier").String() != "priority" {
-					t.Fatal("CPA Fast Mode did not reach the bridge")
+				} else if ojson.GetBytes(request.Request, "service_tier").Exists() || ojson.GetBytes(directBody, "service_tier").Exists() {
+					t.Fatal("unknown model received a forced service tier")
 				}
 			})
 		}

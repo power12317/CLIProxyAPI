@@ -2,7 +2,6 @@ package executor
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,21 +9,29 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
-func fastModeExpectedTier(mode, input string) string {
+// The build catalog is refreshed independently of these transport tests.
+func fastModeExpectedTier(model, mode, input string) string {
 	switch mode {
 	case "default":
 		return ""
-	case "fast":
-		return "priority"
-	case "ultrafast":
-		return "ultrafast"
+	case "fast", "ultrafast":
+		tiers := registry.CodexClientModelServiceTiers(model)
+		if mode == "ultrafast" && tiers.Ultrafast {
+			return "ultrafast"
+		}
+		if tiers.Priority {
+			return "priority"
+		}
+		return ""
 	}
 	switch input {
 	case "fast", "priority":
@@ -90,7 +97,7 @@ func TestCodexFastModeHTTPAndBasispoints(t *testing.T) {
 						} else if _, err := executor.Execute(ctx, auth, req, opts); err != nil {
 							t.Fatal(err)
 						}
-						want := fastModeExpectedTier(mode, input)
+						want := fastModeExpectedTier("gpt-6-astra", mode, input)
 						if captured.serviceTier.String() != want || (want == "" && captured.serviceTier.Exists()) {
 							t.Fatalf("upstream tier=%s want=%q", captured.serviceTier.Raw, want)
 						}
@@ -124,7 +131,7 @@ func TestCodexFastModeCompact(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := fastModeExpectedTier(mode, "ultrafast")
+			want := fastModeExpectedTier("gpt-6-astra", mode, "ultrafast")
 			if captured.serviceTier.String() != want || (want == "" && captured.serviceTier.Exists()) {
 				t.Fatalf("compact tier=%s want=%q", captured.serviceTier.Raw, want)
 			}
@@ -184,7 +191,7 @@ func TestCodexFastModeWebSocket(t *testing.T) {
 				select {
 				case body := <-requests:
 					tier := ojson.GetBytes(body, "service_tier")
-					want := fastModeExpectedTier(mode, "priority")
+					want := fastModeExpectedTier("gpt-6-astra", mode, "priority")
 					if tier.String() != want || (want == "" && tier.Exists()) {
 						t.Fatalf("websocket tier=%s want=%q", tier.Raw, want)
 					}
@@ -193,5 +200,67 @@ func TestCodexFastModeWebSocket(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestCodexFastModeResolvedModel(t *testing.T) {
+	for _, siwc := range []bool{false, true} {
+		for _, tc := range []struct {
+			model, mode string
+		}{
+			{"gpt-6.2-sol", "ultrafast"},
+			{"gpt-6.2-sol", "fast"},
+			{"gpt-6.3-astra(high)", "ultrafast"},
+			{"gpt-6.3-astra", "auto"},
+			{"unknown-speed", "ultrafast"},
+			{"unknown-speed", "fast"},
+			{"unknown-speed", "auto"},
+		} {
+			t.Run(fmt.Sprintf("siwc=%t/%s/%s", siwc, tc.model, tc.mode), func(t *testing.T) {
+				cfg := &config.Config{CodexHeaderDefaults: config.CodexHeaderDefaults{FastMode: tc.mode}}
+				var captured capturedCodexRequest
+				server := newCodexRoutingHintServer(t, &captured)
+				defer server.Close()
+				auth := codexOAuthTestAuth(server.URL)
+				if siwc {
+					auth = codexSIWCAuthForUpdateTest(server.URL)
+				}
+				auth.ID = t.Name()
+				req := coreexecutor.Request{Model: tc.model, Payload: []byte(`{"model":"client-alias","input":[],"service_tier":"ultrafast"}`)}
+				_, err := NewCodexExecutor(cfg).Execute(t.Context(), auth, req, coreexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse})
+				if err != nil {
+					t.Fatal(err)
+				}
+				model, _, _ := strings.Cut(tc.model, "(")
+				want := fastModeExpectedTier(model, tc.mode, "ultrafast")
+				if captured.model.String() != model || captured.serviceTier.String() != want || captured.serviceTier.Exists() != (want != "") {
+					t.Fatalf("model=%s tier=%s want model=%s tier=%q", captured.model.Raw, captured.serviceTier.Raw, model, want)
+				}
+				hint := "model=" + model
+				if want != "" {
+					hint += ";tier=" + want
+				}
+				if siwc {
+					hint = ""
+				}
+				if captured.routingHint != hint {
+					t.Fatalf("hint=%q want %q", captured.routingHint, hint)
+				}
+			})
+		}
+	}
+}
+
+func TestCodexFastModeImageUsesMainModel(t *testing.T) {
+	cfg := &config.Config{CodexHeaderDefaults: config.CodexHeaderDefaults{FastMode: "ultrafast"}}
+	const mainModel = "gpt-6.2-sol"
+	req := coreexecutor.Request{Model: "gpt-image-2", Payload: []byte(`{"model":"gpt-image-2","input":[]}`)}
+	doc, err := NewCodexExecutor(cfg).prepareCodexOpenAIImageDoc(t.Context(), nil, req.Payload, req, coreexecutor.Options{}, mainModel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := fastModeExpectedTier(mainModel, "ultrafast", "")
+	if tier := doc.Get("service_tier"); tier.String() != want || tier.Exists() != (want != "") {
+		t.Fatalf("image main model tier=%s want=%q", tier.Raw, want)
 	}
 }
