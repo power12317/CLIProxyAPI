@@ -66,6 +66,13 @@ func CodexClientModelUsesResponsesLite(slug string) bool {
 	return modelsCatalogStore.codex.UsesResponsesLite(slug)
 }
 
+// CodexClientModelServiceTiers reads the current client catalog without copying it.
+func CodexClientModelServiceTiers(slug string) modelcatalog.CodexServiceTiers {
+	modelsCatalogStore.mu.RLock()
+	defer modelsCatalogStore.mu.RUnlock()
+	return modelsCatalogStore.codex.ServiceTiers(slug)
+}
+
 // CodexClientModelThinkingLevels returns a copy of the template's supported reasoning levels.
 func CodexClientModelThinkingLevels(slug string) []string {
 	modelsCatalogStore.mu.RLock()

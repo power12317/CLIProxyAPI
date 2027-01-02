@@ -766,9 +766,9 @@ func (e *CodexExecutor) executeCompact(ctx context.Context, auth *cliproxyauth.A
 	} else {
 		helps.NormalizeCodexServiceTierDoc(doc)
 	}
+	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
 	helps.ApplyCodexFastModeDoc(doc, e.cfg)
 	requestCtx := helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizerWithOriginalDoc(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslated, originalDoc, req, opts, auth))
-	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
 	toolHeaders := codexToolPolicyHeaders(auth, opts.Headers, baseModel)
 	instructionsResult := ojson.GetBytesNoCopy(req.Payload, "instructions")
 	explicit := instructionsResult.Exists() && strings.TrimSpace(instructionsResult.String()) != ""

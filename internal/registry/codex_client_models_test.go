@@ -500,3 +500,36 @@ func TestRefreshRestoresOnlyExactLegacyCodexEntries(t *testing.T) {
 		}
 	}
 }
+
+func TestCodexServiceTiersFollowClientCatalog(t *testing.T) {
+	original := GetCodexClientModelsJSON()
+	t.Cleanup(func() {
+		if _, err := codexCatalogUpdater.publish(original); err != nil {
+			t.Error(err)
+		}
+	})
+	model := testCodexClientModel("test-speed", 1)
+	for _, tc := range []struct {
+		tiers           []any
+		priority, ultra bool
+	}{
+		{[]any{map[string]any{"id": "priority"}, map[string]any{"id": "ultrafast"}}, true, true},
+		{[]any{map[string]any{"id": " PRIORITY "}}, true, false},
+		{[]any{map[string]any{"id": "ultrafast"}}, false, true},
+		{[]any{nil, map[string]any{"id": "unknown"}, map[string]any{"id": 42}}, false, false},
+		{[]any{map[string]any{"id": "fast"}}, true, false},
+		{[]any{}, false, false},
+	} {
+		model["service_tiers"] = tc.tiers
+		if _, err := codexCatalogUpdater.publish(testCodexClientCatalog(t, model)); err != nil {
+			t.Fatal(err)
+		}
+		got := CodexClientModelServiceTiers(" TEST-Speed ")
+		if got.Priority != tc.priority || got.Ultrafast != tc.ultra {
+			t.Fatalf("service_tiers=%v got %+v", tc.tiers, got)
+		}
+		if other := CodexClientModelServiceTiers("missing-speed"); other.Priority || other.Ultrafast {
+			t.Fatal("unknown model inherited another model's tiers")
+		}
+	}
+}
